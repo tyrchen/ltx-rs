@@ -1,0 +1,25 @@
+[package]
+name = "ltfx"
+description = "CLI for ltfx-rs: Apple Metal 3/4 NAX LTX-2.5 8-bit joint audio-video generation engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[[bin]]
+name = "ltfx"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+half.workspace = true
+ltfx-core.workspace = true
+ltfx-metal-runtime.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

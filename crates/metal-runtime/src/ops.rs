@@ -1,0 +1,783 @@
+//! High-level safe Metal compute kernel dispatchers for LTX-2.5 (`clade:DES-419`).
+
+use std::sync::Arc;
+
+use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2_metal::MTLComputePipelineState;
+
+use crate::{
+    MetalError,
+    context::{BufferSlice, CommandBatch, MetalBuffer, MetalContext, ScratchArena},
+    loader::LinearWeight,
+};
+
+type Pso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+
+/// Pre-compiled Metal compute pipelines and safe dispatchers for LTX-2.5 inference.
+pub struct MetalOps {
+    ctx: Arc<MetalContext>,
+    dummy_buf: MetalBuffer,
+    fwht_block_bf16: Pso,
+    int8_gemv: Pso,
+    int8_gemm_m3: Pso,
+    int8_gemm_nax_32: Option<Pso>,
+    int8_gemm_nax_64: Option<Pso>,
+    bf16_gemv: Pso,
+    bf16_gemm_m3: Pso,
+    bf16_gemm_nax_32: Option<Pso>,
+    bf16_gemm_nax_64: Option<Pso>,
+    rmsnorm_bf16: Pso,
+    rmsnorm_adaln_bf16: Pso,
+    residual_gate_add_bf16: Pso,
+    gelu_approx_bf16: Pso,
+    silu_bf16: Pso,
+    swiglu_bf16: Pso,
+    cast_bf16_to_f32: Pso,
+    cast_f32_to_bf16: Pso,
+    ancestral_euler_step_f32: Pso,
+    apply_split_rope_bf16: Pso,
+    flash_sdpa_bf16_m3: Pso,
+    flash_sdpa_bf16_nax: Option<Pso>,
+}
+
+impl std::fmt::Debug for MetalOps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetalOps")
+            .field("device", &self.ctx.device_name())
+            .field("nax", &self.ctx.supports_nax())
+            .finish()
+    }
+}
+
+impl MetalOps {
+    /// Compiles and caches all core compute pipelines from the embedded AOT `.metallib`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] if any shader pipeline fails to compile.
+    pub fn new(ctx: Arc<MetalContext>) -> Result<Self, MetalError> {
+        let dummy_buf = ctx.alloc_buffer(64)?;
+        let use_nax = ctx.supports_nax();
+        Ok(Self {
+            fwht_block_bf16: ctx.pipeline("fwht_block_bf16")?,
+            int8_gemv: ctx.pipeline("int8_gemv")?,
+            int8_gemm_m3: ctx.pipeline("int8_gemm_m3")?,
+            int8_gemm_nax_32: if use_nax {
+                Some(ctx.pipeline("int8_gemm_nax_32")?)
+            } else {
+                None
+            },
+            int8_gemm_nax_64: if use_nax {
+                Some(ctx.pipeline("int8_gemm_nax_64")?)
+            } else {
+                None
+            },
+            bf16_gemv: ctx.pipeline("bf16_gemv")?,
+            bf16_gemm_m3: ctx.pipeline("bf16_gemm_m3")?,
+            bf16_gemm_nax_32: if use_nax {
+                Some(ctx.pipeline("bf16_gemm_nax_32")?)
+            } else {
+                None
+            },
+            bf16_gemm_nax_64: if use_nax {
+                Some(ctx.pipeline("bf16_gemm_nax_64")?)
+            } else {
+                None
+            },
+            rmsnorm_bf16: ctx.pipeline("rmsnorm_bf16")?,
+            rmsnorm_adaln_bf16: ctx.pipeline("rmsnorm_adaln_bf16")?,
+            residual_gate_add_bf16: ctx.pipeline("residual_gate_add_bf16")?,
+            gelu_approx_bf16: ctx.pipeline("gelu_approx_bf16")?,
+            silu_bf16: ctx.pipeline("silu_bf16")?,
+            swiglu_bf16: ctx.pipeline("swiglu_bf16")?,
+            cast_bf16_to_f32: ctx.pipeline("cast_bf16_to_f32")?,
+            cast_f32_to_bf16: ctx.pipeline("cast_f32_to_bf16")?,
+            ancestral_euler_step_f32: ctx.pipeline("ancestral_euler_step_f32")?,
+            apply_split_rope_bf16: ctx.pipeline("apply_split_rope_bf16")?,
+            flash_sdpa_bf16_m3: ctx.pipeline("flash_sdpa_bf16_m3")?,
+            flash_sdpa_bf16_nax: if use_nax {
+                Some(ctx.pipeline("flash_sdpa_bf16_nax")?)
+            } else {
+                None
+            },
+            ctx,
+            dummy_buf,
+        })
+    }
+
+    /// Underlying [`MetalContext`].
+    #[must_use]
+    pub fn ctx(&self) -> &Arc<MetalContext> {
+        &self.ctx
+    }
+
+    /// Inserts an explicit buffer memory barrier inside `batch`.
+    pub fn barrier(&self, batch: &CommandBatch) {
+        batch.memory_barrier();
+    }
+
+    /// Encodes normalized block-wise Fast Walsh-Hadamard Transform (`1 / sqrt(group_size)`)
+    /// along the inner dimension `k` of `x[m, k]` -> `y[m, k]` (BF16). Safe in-place (`x == y`).
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if `group_size` is invalid or does not divide `k`.
+    pub fn fwht_block(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        y: BufferSlice<'_>,
+        m: usize,
+        k: usize,
+        group_size: usize,
+    ) -> Result<(), MetalError> {
+        if !group_size.is_power_of_two() || !(2..=1024).contains(&group_size) {
+            return Err(MetalError::Shape(format!(
+                "fwht_block: unsupported group_size {group_size}"
+            )));
+        }
+        if !k.is_multiple_of(group_size) {
+            return Err(MetalError::Shape(format!(
+                "fwht_block: k={k} is not divisible by group_size={group_size}"
+            )));
+        }
+        check_bf16_bounds("fwht_block.x", x, m, k)?;
+        check_bf16_bounds("fwht_block.y", y, m, k)?;
+        if m == 0 || k == 0 {
+            return Ok(());
+        }
+
+        let m_u = to_u32("fwht_block.m", m)?;
+        let k_u = to_u32("fwht_block.k", k)?;
+        let g_u = to_u32("fwht_block.g", group_size)?;
+
+        batch.set_pipeline(&self.fwht_block_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, y);
+        batch.set_bytes(2, &m_u);
+        batch.set_bytes(3, &k_u);
+        batch.set_bytes(4, &g_u);
+
+        let tg_x = (group_size / 2).clamp(32, 256);
+        batch.dispatch_threadgroups((k / group_size, m, 1), (tg_x, 1, 1));
+        Ok(())
+    }
+
+    /// Encodes `y[m, n] = x[m, k] @ W[n, k]^T (+ bias)` supporting BF16, INT8 rowwise, and
+    /// INT8-ConvRot (automatically fusing online Block-FWHT via `arena` when needed).
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions or buffer capacities are invalid.
+    pub fn linear(
+        &self,
+        batch: &CommandBatch,
+        arena: &ScratchArena,
+        x: BufferSlice<'_>,
+        w: &LinearWeight,
+        y: BufferSlice<'_>,
+        m: usize,
+    ) -> Result<(), MetalError> {
+        let k = w.in_features();
+        if let Some(group_size) = w.convrot_group_size() {
+            let x_rot = arena.alloc_elems::<half::bf16>(m * k)?;
+            self.fwht_block(batch, x, x_rot, m, k, group_size)?;
+            batch.memory_barrier();
+            return self.linear_pre_rotated(batch, x_rot, w, y, m);
+        }
+        self.linear_pre_rotated(batch, x, w, y, m)
+    }
+
+    /// Encodes `y[m, n] = x_ready[m, k] @ W[n, k]^T (+ bias)` assuming `x_ready` has ALREADY
+    /// been Block-FWHT rotated if `w` is an INT8-ConvRot layer (enables rotating once for Q/K/V).
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions or buffer capacities are invalid.
+    pub fn linear_pre_rotated(
+        &self,
+        batch: &CommandBatch,
+        x_ready: BufferSlice<'_>,
+        w: &LinearWeight,
+        y: BufferSlice<'_>,
+        m: usize,
+    ) -> Result<(), MetalError> {
+        let k = w.in_features();
+        let n = w.out_features();
+        check_bf16_bounds("linear.x", x_ready, m, k)?;
+        check_bf16_bounds("linear.y", y, m, n)?;
+        if m == 0 || k == 0 || n == 0 {
+            return Ok(());
+        }
+
+        let m_u = to_u32("linear.m", m)?;
+        let k_u = to_u32("linear.k", k)?;
+        let n_u = to_u32("linear.n", n)?;
+
+        match w {
+            LinearWeight::Bf16 { weight, bias, .. } => {
+                let (bias_buf, has_bias) = match bias {
+                    Some(b) => (b, 1u32),
+                    None => (&self.dummy_buf, 0u32),
+                };
+                if m == 1 {
+                    batch.set_pipeline(&self.bf16_gemv);
+                    batch.set_slice(0, x_ready);
+                    batch.set_buffer(1, weight);
+                    batch.set_buffer(2, bias_buf);
+                    batch.set_slice(3, y);
+                    batch.set_bytes(4, &k_u);
+                    batch.set_bytes(5, &n_u);
+                    batch.set_bytes(6, &has_bias);
+                    batch.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
+                } else if m >= 64
+                    && n >= 64
+                    && let Some(pso) = &self.bf16_gemm_nax_64
+                {
+                    batch.set_pipeline(pso);
+                    batch.set_slice(0, x_ready);
+                    batch.set_buffer(1, weight);
+                    batch.set_buffer(2, bias_buf);
+                    batch.set_slice(3, y);
+                    batch.set_bytes(4, &m_u);
+                    batch.set_bytes(5, &k_u);
+                    batch.set_bytes(6, &n_u);
+                    batch.set_bytes(7, &has_bias);
+                    batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(64), 1), (128, 1, 1));
+                } else if let Some(pso) = &self.bf16_gemm_nax_32 {
+                    batch.set_pipeline(pso);
+                    batch.set_slice(0, x_ready);
+                    batch.set_buffer(1, weight);
+                    batch.set_buffer(2, bias_buf);
+                    batch.set_slice(3, y);
+                    batch.set_bytes(4, &m_u);
+                    batch.set_bytes(5, &k_u);
+                    batch.set_bytes(6, &n_u);
+                    batch.set_bytes(7, &has_bias);
+                    batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
+                } else {
+                    batch.set_pipeline(&self.bf16_gemm_m3);
+                    batch.set_slice(0, x_ready);
+                    batch.set_buffer(1, weight);
+                    batch.set_buffer(2, bias_buf);
+                    batch.set_slice(3, y);
+                    batch.set_bytes(4, &m_u);
+                    batch.set_bytes(5, &k_u);
+                    batch.set_bytes(6, &n_u);
+                    batch.set_bytes(7, &has_bias);
+                    batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
+                }
+            }
+            LinearWeight::Int8 {
+                weight,
+                scale,
+                bias,
+                ..
+            } => {
+                let (bias_buf, has_bias) = match bias {
+                    Some(b) => (b, 1u32),
+                    None => (&self.dummy_buf, 0u32),
+                };
+                if m == 1 {
+                    batch.set_pipeline(&self.int8_gemv);
+                    batch.set_slice(0, x_ready);
+                    batch.set_buffer(1, weight);
+                    batch.set_buffer(2, scale);
+                    batch.set_buffer(3, bias_buf);
+                    batch.set_slice(4, y);
+                    batch.set_bytes(5, &k_u);
+                    batch.set_bytes(6, &n_u);
+                    batch.set_bytes(7, &has_bias);
+                    batch.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
+                } else if m >= 64
+                    && n >= 64
+                    && let Some(pso) = &self.int8_gemm_nax_64
+                {
+                    batch.set_pipeline(pso);
+                    batch.set_slice(0, x_ready);
+                    batch.set_buffer(1, weight);
+                    batch.set_buffer(2, scale);
+                    batch.set_buffer(3, bias_buf);
+                    batch.set_slice(4, y);
+                    batch.set_bytes(5, &m_u);
+                    batch.set_bytes(6, &k_u);
+                    batch.set_bytes(7, &n_u);
+                    batch.set_bytes(8, &has_bias);
+                    batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(64), 1), (128, 1, 1));
+                } else if let Some(pso) = &self.int8_gemm_nax_32 {
+                    batch.set_pipeline(pso);
+                    batch.set_slice(0, x_ready);
+                    batch.set_buffer(1, weight);
+                    batch.set_buffer(2, scale);
+                    batch.set_buffer(3, bias_buf);
+                    batch.set_slice(4, y);
+                    batch.set_bytes(5, &m_u);
+                    batch.set_bytes(6, &k_u);
+                    batch.set_bytes(7, &n_u);
+                    batch.set_bytes(8, &has_bias);
+                    batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
+                } else {
+                    batch.set_pipeline(&self.int8_gemm_m3);
+                    batch.set_slice(0, x_ready);
+                    batch.set_buffer(1, weight);
+                    batch.set_buffer(2, scale);
+                    batch.set_buffer(3, bias_buf);
+                    batch.set_slice(4, y);
+                    batch.set_bytes(5, &m_u);
+                    batch.set_bytes(6, &k_u);
+                    batch.set_bytes(7, &n_u);
+                    batch.set_bytes(8, &has_bias);
+                    batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Row-wise RMSNorm over `[num_rows, dim]` BF16 with optional learned weight `[dim]`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if bounds are invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        weight: Option<BufferSlice<'_>>,
+        y: BufferSlice<'_>,
+        num_rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<(), MetalError> {
+        check_bf16_bounds("rmsnorm.x", x, num_rows, dim)?;
+        check_bf16_bounds("rmsnorm.y", y, num_rows, dim)?;
+        let (w_slice, has_weight) = match weight {
+            Some(w) => {
+                check_bf16_bounds("rmsnorm.weight", w, 1, dim)?;
+                (w, 1u32)
+            }
+            None => (self.dummy_buf.as_slice(), 0u32),
+        };
+        if num_rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        let dim_u = to_u32("rmsnorm.dim", dim)?;
+        batch.set_pipeline(&self.rmsnorm_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, w_slice);
+        batch.set_slice(2, y);
+        batch.set_bytes(3, &dim_u);
+        batch.set_bytes(4, &eps);
+        batch.set_bytes(5, &has_weight);
+        batch.dispatch_threadgroups((num_rows, 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Fused `RMSNorm(x) * (1 + scale) + shift` over `[num_rows, dim]` BF16.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if bounds are invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_adaln(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        scale: BufferSlice<'_>,
+        shift: BufferSlice<'_>,
+        y: BufferSlice<'_>,
+        num_rows: usize,
+        dim: usize,
+        eps: f32,
+        per_row_mod: bool,
+    ) -> Result<(), MetalError> {
+        check_bf16_bounds("rmsnorm_adaln.x", x, num_rows, dim)?;
+        check_bf16_bounds("rmsnorm_adaln.y", y, num_rows, dim)?;
+        let mod_rows = if per_row_mod { num_rows } else { 1 };
+        check_bf16_bounds("rmsnorm_adaln.scale", scale, mod_rows, dim)?;
+        check_bf16_bounds("rmsnorm_adaln.shift", shift, mod_rows, dim)?;
+        if num_rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        let dim_u = to_u32("rmsnorm_adaln.dim", dim)?;
+        let per_row_u = u32::from(per_row_mod);
+        batch.set_pipeline(&self.rmsnorm_adaln_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, scale);
+        batch.set_slice(2, shift);
+        batch.set_slice(3, y);
+        batch.set_bytes(4, &dim_u);
+        batch.set_bytes(5, &eps);
+        batch.set_bytes(6, &per_row_u);
+        batch.dispatch_threadgroups((num_rows, 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Fused gated residual connection: `out = x + gate * y` over `[num_rows, dim]` BF16.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if bounds are invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn residual_gate_add(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        y: BufferSlice<'_>,
+        gate: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        num_rows: usize,
+        dim: usize,
+        per_row_gate: bool,
+    ) -> Result<(), MetalError> {
+        check_bf16_bounds("residual_gate_add.x", x, num_rows, dim)?;
+        check_bf16_bounds("residual_gate_add.y", y, num_rows, dim)?;
+        check_bf16_bounds("residual_gate_add.out", out, num_rows, dim)?;
+        let g_rows = if per_row_gate { num_rows } else { 1 };
+        check_bf16_bounds("residual_gate_add.gate", gate, g_rows, dim)?;
+        if num_rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        let rows_u = to_u32("residual_gate_add.rows", num_rows)?;
+        let dim_u = to_u32("residual_gate_add.dim", dim)?;
+        let per_row_u = u32::from(per_row_gate);
+        batch.set_pipeline(&self.residual_gate_add_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, y);
+        batch.set_slice(2, gate);
+        batch.set_slice(3, out);
+        batch.set_bytes(4, &rows_u);
+        batch.set_bytes(5, &dim_u);
+        batch.set_bytes(6, &per_row_u);
+        batch.dispatch_threads((dim, num_rows, 1), (dim.min(256), 1, 1));
+        Ok(())
+    }
+
+    /// Tanh-approximate GELU over `n` BF16 elements (safe in-place).
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if bounds are invalid.
+    pub fn gelu_approx(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        y: BufferSlice<'_>,
+        n: usize,
+    ) -> Result<(), MetalError> {
+        check_bf16_bounds("gelu_approx.x", x, 1, n)?;
+        check_bf16_bounds("gelu_approx.y", y, 1, n)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("gelu_approx.n", n)?;
+        batch.set_pipeline(&self.gelu_approx_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, y);
+        batch.set_bytes(2, &n_u);
+        batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
+        Ok(())
+    }
+
+    /// SiLU activation over `n` BF16 elements.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if bounds are invalid.
+    pub fn silu(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        y: BufferSlice<'_>,
+        n: usize,
+    ) -> Result<(), MetalError> {
+        check_bf16_bounds("silu.x", x, 1, n)?;
+        check_bf16_bounds("silu.y", y, 1, n)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("silu.n", n)?;
+        batch.set_pipeline(&self.silu_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, y);
+        batch.set_bytes(2, &n_u);
+        batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
+        Ok(())
+    }
+
+    /// Fused SwiGLU `silu(gate) * up` over `n` BF16 elements.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if bounds are invalid.
+    pub fn swiglu(
+        &self,
+        batch: &CommandBatch,
+        gate: BufferSlice<'_>,
+        up: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        n: usize,
+    ) -> Result<(), MetalError> {
+        check_bf16_bounds("swiglu.gate", gate, 1, n)?;
+        check_bf16_bounds("swiglu.up", up, 1, n)?;
+        check_bf16_bounds("swiglu.out", out, 1, n)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("swiglu.n", n)?;
+        batch.set_pipeline(&self.swiglu_bf16);
+        batch.set_slice(0, gate);
+        batch.set_slice(1, up);
+        batch.set_slice(2, out);
+        batch.set_bytes(3, &n_u);
+        batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
+        Ok(())
+    }
+
+    /// Casts `n` BF16 elements to FP32.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if bounds are invalid.
+    pub fn cast_bf16_to_f32(
+        &self,
+        batch: &CommandBatch,
+        src: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        n: usize,
+    ) -> Result<(), MetalError> {
+        check_bf16_bounds("cast_bf16_to_f32.src", src, 1, n)?;
+        check_f32_bounds("cast_bf16_to_f32.dst", dst, 1, n)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("cast_bf16_to_f32.n", n)?;
+        batch.set_pipeline(&self.cast_bf16_to_f32);
+        batch.set_slice(0, src);
+        batch.set_slice(1, dst);
+        batch.set_bytes(2, &n_u);
+        batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
+        Ok(())
+    }
+
+    /// Casts `n` FP32 elements to BF16.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if bounds are invalid.
+    pub fn cast_f32_to_bf16(
+        &self,
+        batch: &CommandBatch,
+        src: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        n: usize,
+    ) -> Result<(), MetalError> {
+        check_f32_bounds("cast_f32_to_bf16.src", src, 1, n)?;
+        check_bf16_bounds("cast_f32_to_bf16.dst", dst, 1, n)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("cast_f32_to_bf16.n", n)?;
+        batch.set_pipeline(&self.cast_f32_to_bf16);
+        batch.set_slice(0, src);
+        batch.set_slice(1, dst);
+        batch.set_bytes(2, &n_u);
+        batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
+        Ok(())
+    }
+
+    /// On-GPU FP32 Ancestral Euler SDE step: `out = sample + dt * velocity + noise_coeff * noise`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if bounds are invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ancestral_euler_step_f32(
+        &self,
+        batch: &CommandBatch,
+        sample: BufferSlice<'_>,
+        velocity: BufferSlice<'_>,
+        noise: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        n: usize,
+        dt: f32,
+        noise_coeff: f32,
+    ) -> Result<(), MetalError> {
+        check_f32_bounds("euler.sample", sample, 1, n)?;
+        check_f32_bounds("euler.velocity", velocity, 1, n)?;
+        check_f32_bounds("euler.noise", noise, 1, n)?;
+        check_f32_bounds("euler.out", out, 1, n)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("euler.n", n)?;
+        batch.set_pipeline(&self.ancestral_euler_step_f32);
+        batch.set_slice(0, sample);
+        batch.set_slice(1, velocity);
+        batch.set_slice(2, noise);
+        batch.set_slice(3, out);
+        batch.set_bytes(4, &n_u);
+        batch.set_bytes(5, &dt);
+        batch.set_bytes(6, &noise_coeff);
+        batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
+        Ok(())
+    }
+
+    /// Applies LTX-2.5 Split-RoPE in-place to `x[seq_len, num_heads, head_dim]` (BF16).
+    /// `cos_table` / `sin_table` have shape `[seq_len, num_heads * (head_dim / 2)]` (FP32).
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if `head_dim` is odd or bounds are invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_split_rope(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        cos_table: BufferSlice<'_>,
+        sin_table: BufferSlice<'_>,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<(), MetalError> {
+        if head_dim == 0 || !head_dim.is_multiple_of(2) {
+            return Err(MetalError::Shape(format!(
+                "apply_split_rope: head_dim ({head_dim}) must be non-zero even"
+            )));
+        }
+        let half_d = head_dim / 2;
+        check_bf16_bounds("split_rope.x", x, seq_len, num_heads * head_dim)?;
+        check_f32_bounds("split_rope.cos", cos_table, seq_len, num_heads * half_d)?;
+        check_f32_bounds("split_rope.sin", sin_table, seq_len, num_heads * half_d)?;
+        if seq_len == 0 || num_heads == 0 {
+            return Ok(());
+        }
+        let l_u = to_u32("split_rope.seq_len", seq_len)?;
+        let h_u = to_u32("split_rope.num_heads", num_heads)?;
+        let d_u = to_u32("split_rope.head_dim", head_dim)?;
+
+        batch.set_pipeline(&self.apply_split_rope_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, cos_table);
+        batch.set_slice(2, sin_table);
+        batch.set_bytes(3, &l_u);
+        batch.set_bytes(4, &h_u);
+        batch.set_bytes(5, &d_u);
+        batch.dispatch_threads(
+            (half_d, num_heads, seq_len),
+            (half_d.min(64), num_heads.min(4), 1),
+        );
+        Ok(())
+    }
+
+    /// Tiled Online-Softmax FlashAttention supporting Self-Attention (`l_q == l_k`),
+    /// Cross-Attention (`l_q != l_k`), GQA/MHA (`num_heads % num_kv_heads == 0`), and
+    /// optional causal masking. Automatically dispatches Metal 4 NAX when available.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions or buffer bounds are invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_sdpa(
+        &self,
+        batch: &CommandBatch,
+        q: BufferSlice<'_>,
+        k: BufferSlice<'_>,
+        v: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        l_q: usize,
+        l_k: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+        is_causal: bool,
+    ) -> Result<(), MetalError> {
+        if num_kv_heads == 0 || !num_heads.is_multiple_of(num_kv_heads) {
+            return Err(MetalError::Shape(format!(
+                "flash_sdpa: num_heads ({num_heads}) not divisible by num_kv_heads ({num_kv_heads})"
+            )));
+        }
+        if head_dim == 0 || head_dim > 256 {
+            return Err(MetalError::Shape(format!(
+                "flash_sdpa: unsupported head_dim {head_dim} (expected 1..=256)"
+            )));
+        }
+        check_bf16_bounds("flash_sdpa.q", q, l_q, num_heads * head_dim)?;
+        check_bf16_bounds("flash_sdpa.k", k, l_k, num_kv_heads * head_dim)?;
+        check_bf16_bounds("flash_sdpa.v", v, l_k, num_kv_heads * head_dim)?;
+        check_bf16_bounds("flash_sdpa.out", out, l_q, num_heads * head_dim)?;
+        if l_q == 0 || l_k == 0 || num_heads == 0 {
+            return Ok(());
+        }
+
+        let lq_u = to_u32("flash_sdpa.l_q", l_q)?;
+        let lk_u = to_u32("flash_sdpa.l_k", l_k)?;
+        let h_u = to_u32("flash_sdpa.num_heads", num_heads)?;
+        let hkv_u = to_u32("flash_sdpa.num_kv_heads", num_kv_heads)?;
+        let d_u = to_u32("flash_sdpa.head_dim", head_dim)?;
+        let causal_u = u32::from(is_causal);
+
+        if (head_dim == 64 || head_dim == 128)
+            && l_q >= 8
+            && let Some(pso) = &self.flash_sdpa_bf16_nax
+        {
+            batch.set_pipeline(pso);
+            batch.set_slice(0, q);
+            batch.set_slice(1, k);
+            batch.set_slice(2, v);
+            batch.set_slice(3, out);
+            batch.set_bytes(4, &lq_u);
+            batch.set_bytes(5, &lk_u);
+            batch.set_bytes(6, &h_u);
+            batch.set_bytes(7, &hkv_u);
+            batch.set_bytes(8, &d_u);
+            batch.set_bytes(9, &scale);
+            batch.set_bytes(10, &causal_u);
+            batch.dispatch_threadgroups((num_heads, l_q.div_ceil(16), 1), (128, 1, 1));
+        } else {
+            batch.set_pipeline(&self.flash_sdpa_bf16_m3);
+            batch.set_slice(0, q);
+            batch.set_slice(1, k);
+            batch.set_slice(2, v);
+            batch.set_slice(3, out);
+            batch.set_bytes(4, &lq_u);
+            batch.set_bytes(5, &lk_u);
+            batch.set_bytes(6, &h_u);
+            batch.set_bytes(7, &hkv_u);
+            batch.set_bytes(8, &d_u);
+            batch.set_bytes(9, &scale);
+            batch.set_bytes(10, &causal_u);
+            batch.dispatch_threadgroups((num_heads, l_q, 1), (32, 1, 1));
+        }
+        Ok(())
+    }
+}
+
+fn to_u32(label: &str, v: usize) -> Result<u32, MetalError> {
+    u32::try_from(v).map_err(|_| MetalError::Shape(format!("{label}={v} overflows u32")))
+}
+
+fn check_bf16_bounds(
+    label: &str,
+    slice: BufferSlice<'_>,
+    rows: usize,
+    cols: usize,
+) -> Result<(), MetalError> {
+    let need = rows
+        .checked_mul(cols)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| MetalError::Shape(format!("{label} byte size overflow")))?;
+    if slice.byte_len() < need {
+        return Err(MetalError::Shape(format!(
+            "{label} buffer too small: need {need}B for [{rows}, {cols}] BF16, got {}B",
+            slice.byte_len()
+        )));
+    }
+    Ok(())
+}
+
+fn check_f32_bounds(
+    label: &str,
+    slice: BufferSlice<'_>,
+    rows: usize,
+    cols: usize,
+) -> Result<(), MetalError> {
+    let need = rows
+        .checked_mul(cols)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| MetalError::Shape(format!("{label} byte size overflow")))?;
+    if slice.byte_len() < need {
+        return Err(MetalError::Shape(format!(
+            "{label} buffer too small: need {need}B for [{rows}, {cols}] F32, got {}B",
+            slice.byte_len()
+        )));
+    }
+    Ok(())
+}

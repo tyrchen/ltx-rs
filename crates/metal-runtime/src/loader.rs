@@ -1,0 +1,600 @@
+//! Direct-`pread` `.safetensors` loader targeting unified-memory [`MetalBuffer`] allocations
+//! with native ComfyUI `.comfy_quant` (`int8_tensorwise` + `convrot`) parsing (`clade:DES-419`).
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::File,
+    io::Read as _,
+    os::unix::fs::FileExt as _,
+    path::{Path, PathBuf},
+};
+
+use half::bf16;
+use ltfx_core::QuantFormat;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    MetalError,
+    context::{MetalBuffer, MetalContext, MetalResidencySet},
+};
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawTensorEntry {
+    dtype: String,
+    shape: Vec<usize>,
+    data_offsets: [usize; 2],
+}
+
+/// Parsed `.comfy_quant` per-layer quantization descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComfyQuantConfig {
+    /// Format identifier (e.g. `"int8_tensorwise"`, `"float8_e4m3fn"`).
+    pub format: String,
+    /// Whether orthogonal block-Hadamard rotation (`convrot`) was applied to input channels.
+    #[serde(default)]
+    pub convrot: bool,
+    /// Hadamard block group size (default 256 when `convrot` is true).
+    #[serde(default)]
+    pub convrot_groupsize: Option<usize>,
+    /// Legacy alias for group size used by some converters.
+    #[serde(default)]
+    pub group_size: Option<usize>,
+}
+
+impl ComfyQuantConfig {
+    /// Resolves this descriptor into a normalized [`QuantFormat`].
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Safetensors`] if `convrot` group size is not a supported power of 2.
+    pub fn to_quant_format(&self) -> Result<QuantFormat, MetalError> {
+        let fmt = self.format.to_ascii_lowercase();
+        if fmt.contains("int8") {
+            if self.convrot {
+                let g = self.convrot_groupsize.or(self.group_size).unwrap_or(256);
+                if !g.is_power_of_two() || !(2..=1024).contains(&g) {
+                    return Err(MetalError::Safetensors(format!(
+                        "unsupported convrot group_size {g} (expected power of 2 in 2..=1024)"
+                    )));
+                }
+                Ok(QuantFormat::Int8ConvRot { group_size: g })
+            } else {
+                Ok(QuantFormat::Int8Rowwise)
+            }
+        } else if fmt.contains("float8") || fmt.contains("fp8") {
+            Ok(QuantFormat::Fp8E4M3)
+        } else {
+            Ok(QuantFormat::Bf16)
+        }
+    }
+}
+
+/// Metadata for a tensor stored in one of the opened `.safetensors` files.
+#[derive(Debug, Clone)]
+pub struct TensorInfo {
+    file_idx: usize,
+    /// Safetensors dtype tag (e.g. `"I8"`, `"BF16"`, `"F32"`, `"U8"`, `"F8_E4M3"`).
+    pub dtype: String,
+    /// Tensor dimensions.
+    pub shape: Vec<usize>,
+    abs_offset: u64,
+    /// Raw byte length of the tensor payload.
+    pub byte_len: usize,
+}
+
+/// High-level inspection summary of a `.safetensors` checkpoint.
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckpointSummary {
+    /// Total tensor count (excluding `__metadata__`).
+    pub total_tensors: usize,
+    /// Total tensor payload size in bytes.
+    pub total_bytes: u64,
+    /// Breakdown of `(dtype -> (tensor_count, total_bytes))`.
+    pub dtype_breakdown: BTreeMap<String, (usize, u64)>,
+    /// Number of `.comfy_quant` layer metadata tensors found.
+    pub comfy_quant_layers: usize,
+    /// Distinct `.comfy_quant` format summaries (`format/convrot/group_size -> count`).
+    pub quant_formats: BTreeMap<String, usize>,
+    /// Top-level `__metadata__` keys present in the safetensors header.
+    pub metadata_keys: Vec<String>,
+}
+
+/// Loaded GPU linear layer weight supporting dense BF16, INT8 rowwise, and INT8-ConvRot.
+#[derive(Debug)]
+pub enum LinearWeight {
+    /// Unquantized BF16 weight `[out_features, in_features]` + optional BF16 bias `[out_features]`.
+    Bf16 {
+        /// Weight matrix `[out_features, in_features]` in BF16.
+        weight: MetalBuffer,
+        /// Optional bias `[out_features]` in BF16.
+        bias: Option<MetalBuffer>,
+        /// Number of input features (`K`).
+        in_features: usize,
+        /// Number of output features (`N`).
+        out_features: usize,
+    },
+    /// Quantized INT8 weight `[out_features, in_features]` + per-row FP32 `scale[out_features]`
+    /// + optional block-Hadamard rotation (`convrot_group_size`).
+    Int8 {
+        /// Signed INT8 weight matrix `[out_features, in_features]`.
+        weight: MetalBuffer,
+        /// Per-output-row FP32 scale `[out_features]` (scalar scales broadcast on load).
+        scale: MetalBuffer,
+        /// Optional bias `[out_features]` in BF16.
+        bias: Option<MetalBuffer>,
+        /// Number of input features (`K`).
+        in_features: usize,
+        /// Number of output features (`N`).
+        out_features: usize,
+        /// If `Some(g)`, activations must be rotated by Block-FWHT(`g`) before matmul.
+        convrot_group_size: Option<usize>,
+    },
+}
+
+impl LinearWeight {
+    /// Input feature dimension (`K`).
+    #[must_use]
+    pub const fn in_features(&self) -> usize {
+        match self {
+            Self::Bf16 { in_features, .. } | Self::Int8 { in_features, .. } => *in_features,
+        }
+    }
+
+    /// Output feature dimension (`N`).
+    #[must_use]
+    pub const fn out_features(&self) -> usize {
+        match self {
+            Self::Bf16 { out_features, .. } | Self::Int8 { out_features, .. } => *out_features,
+        }
+    }
+
+    /// ConvRot Hadamard group size, if this layer uses ConvRot quantization.
+    #[must_use]
+    pub const fn convrot_group_size(&self) -> Option<usize> {
+        match self {
+            Self::Bf16 { .. } => None,
+            Self::Int8 {
+                convrot_group_size, ..
+            } => *convrot_group_size,
+        }
+    }
+
+    /// Total GPU buffer bytes occupied by this layer's weights, scales, and bias.
+    #[must_use]
+    pub const fn byte_len(&self) -> usize {
+        match self {
+            Self::Bf16 { weight, bias, .. } => {
+                weight.byte_len()
+                    + match bias {
+                        Some(b) => b.byte_len(),
+                        None => 0,
+                    }
+            }
+            Self::Int8 {
+                weight,
+                scale,
+                bias,
+                ..
+            } => {
+                weight.byte_len()
+                    + scale.byte_len()
+                    + match bias {
+                        Some(b) => b.byte_len(),
+                        None => 0,
+                    }
+            }
+        }
+    }
+
+    /// Registers all GPU buffers belonging to this linear layer into a [`MetalResidencySet`].
+    pub fn add_to_residency(&self, residency: &mut MetalResidencySet) {
+        match self {
+            Self::Bf16 { weight, bias, .. } => {
+                residency.add_buffer(weight);
+                if let Some(b) = bias {
+                    residency.add_buffer(b);
+                }
+            }
+            Self::Int8 {
+                weight,
+                scale,
+                bias,
+                ..
+            } => {
+                residency.add_buffer(weight);
+                residency.add_buffer(scale);
+                if let Some(b) = bias {
+                    residency.add_buffer(b);
+                }
+            }
+        }
+    }
+}
+
+/// Direct-`pread` safetensors reader supporting single-file and sharded LTX-2.5 checkpoints.
+pub struct SafetensorsReader {
+    files: Vec<File>,
+    tensors: HashMap<String, TensorInfo>,
+    metadata: HashMap<String, serde_json::Value>,
+}
+
+impl std::fmt::Debug for SafetensorsReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SafetensorsReader")
+            .field("num_files", &self.files.len())
+            .field("num_tensors", &self.tensors.len())
+            .finish()
+    }
+}
+
+impl SafetensorsReader {
+    /// Opens a single `.safetensors` file.
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] if the file cannot be read or has an invalid header.
+    pub fn open_file(path: &Path) -> Result<Self, MetalError> {
+        Self::open_files(&[path.to_path_buf()])
+    }
+
+    /// Opens one or more `.safetensors` files and parses their headers without loading payloads.
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] if any file cannot be opened or contains malformed metadata.
+    pub fn open_files(paths: &[PathBuf]) -> Result<Self, MetalError> {
+        if paths.is_empty() {
+            return Err(MetalError::Safetensors(
+                "no safetensors files supplied".to_owned(),
+            ));
+        }
+
+        let mut files = Vec::with_capacity(paths.len());
+        let mut tensors = HashMap::new();
+        let mut metadata = HashMap::new();
+
+        for (file_idx, path) in paths.iter().enumerate() {
+            let mut f = File::open(path)?;
+            let file_len = f.metadata()?.len();
+            let mut len_buf = [0u8; 8];
+            f.read_exact(&mut len_buf)?;
+            let hdr_len = usize::try_from(u64::from_le_bytes(len_buf)).map_err(|_| {
+                MetalError::Safetensors(format!("header length overflow in {}", path.display()))
+            })?;
+            if hdr_len == 0 || hdr_len > 256 * 1024 * 1024 {
+                return Err(MetalError::Safetensors(format!(
+                    "unreasonable safetensors header length {hdr_len} in {}",
+                    path.display()
+                )));
+            }
+            let data_start = 8u64
+                .checked_add(hdr_len as u64)
+                .ok_or_else(|| MetalError::Safetensors("header offset overflow".to_owned()))?;
+            if data_start > file_len {
+                return Err(MetalError::Safetensors(format!(
+                    "header end {data_start} exceeds file length {file_len} in {}",
+                    path.display()
+                )));
+            }
+            let mut hdr_bytes = vec![0u8; hdr_len];
+            f.read_exact(&mut hdr_bytes)?;
+            let raw_map: HashMap<String, serde_json::Value> = serde_json::from_slice(&hdr_bytes)
+                .map_err(|e| {
+                    MetalError::Safetensors(format!(
+                        "invalid safetensors header in {}: {e}",
+                        path.display()
+                    ))
+                })?;
+
+            for (name, val) in raw_map {
+                if name == "__metadata__" {
+                    if let Some(obj) = val.as_object() {
+                        for (mk, mv) in obj {
+                            metadata.insert(mk.clone(), mv.clone());
+                        }
+                    }
+                    continue;
+                }
+                let entry: RawTensorEntry = serde_json::from_value(val).map_err(|e| {
+                    MetalError::Safetensors(format!("invalid tensor entry '{name}': {e}"))
+                })?;
+                if entry.data_offsets[1] < entry.data_offsets[0] {
+                    return Err(MetalError::Safetensors(format!(
+                        "inverted data_offsets for tensor '{name}'"
+                    )));
+                }
+                let byte_len = entry.data_offsets[1] - entry.data_offsets[0];
+                let abs_offset = data_start
+                    .checked_add(entry.data_offsets[0] as u64)
+                    .ok_or_else(|| {
+                        MetalError::Safetensors(format!("tensor offset overflow for '{name}'"))
+                    })?;
+                let abs_end = abs_offset.checked_add(byte_len as u64).ok_or_else(|| {
+                    MetalError::Safetensors(format!("tensor end offset overflow for '{name}'"))
+                })?;
+                if abs_end > file_len {
+                    return Err(MetalError::Safetensors(format!(
+                        "tensor '{name}' range [{abs_offset}..{abs_end}] exceeds file length \
+                         {file_len}"
+                    )));
+                }
+                tensors.insert(
+                    name,
+                    TensorInfo {
+                        file_idx,
+                        dtype: entry.dtype,
+                        shape: entry.shape,
+                        abs_offset,
+                        byte_len,
+                    },
+                );
+            }
+            files.push(f);
+        }
+
+        Ok(Self {
+            files,
+            tensors,
+            metadata,
+        })
+    }
+
+    /// Returns metadata for tensor `name`, if present.
+    #[must_use]
+    pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+        self.tensors.get(name)
+    }
+
+    /// Returns all parsed `__metadata__` entries.
+    #[must_use]
+    pub const fn metadata(&self) -> &HashMap<String, serde_json::Value> {
+        &self.metadata
+    }
+
+    /// Reads raw bytes for tensor `name` via `pread`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] if tensor is missing or `pread` fails.
+    pub fn read_raw_bytes(&self, name: &str) -> Result<Vec<u8>, MetalError> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
+        let mut buf = vec![0u8; info.byte_len];
+        if info.byte_len > 0 {
+            self.files[info.file_idx].read_exact_at(&mut buf, info.abs_offset)?;
+        }
+        Ok(buf)
+    }
+
+    /// Directly `pread`s tensor `name` into a freshly allocated unified-memory [`MetalBuffer`]
+    /// with zero intermediate heap copy.
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] if tensor is missing, allocation fails, or `pread` fails.
+    pub fn load_buffer_raw(
+        &self,
+        ctx: &MetalContext,
+        name: &str,
+    ) -> Result<(MetalBuffer, TensorInfo), MetalError> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?
+            .clone();
+        let mut buf = ctx.alloc_buffer(info.byte_len)?;
+        if info.byte_len > 0 {
+            self.files[info.file_idx]
+                .read_exact_at(&mut buf.as_mut_bytes()[..info.byte_len], info.abs_offset)?;
+        }
+        Ok((buf, info))
+    }
+
+    /// Parses a `.comfy_quant` descriptor for layer `prefix` (checking both `<prefix>.comfy_quant`
+    /// U8 tensor and `__metadata__["_quantization_metadata"]`).
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Safetensors`] if a `.comfy_quant` payload exists but is invalid JSON.
+    pub fn parse_comfy_quant(&self, prefix: &str) -> Result<Option<ComfyQuantConfig>, MetalError> {
+        let tensor_key = format!("{prefix}.comfy_quant");
+        if self.tensors.contains_key(&tensor_key) {
+            let bytes = self.read_raw_bytes(&tensor_key)?;
+            let cfg: ComfyQuantConfig = serde_json::from_slice(&bytes).map_err(|e| {
+                MetalError::Safetensors(format!("invalid JSON in '{tensor_key}': {e}"))
+            })?;
+            return Ok(Some(cfg));
+        }
+
+        if let Some(qmeta_val) = self.metadata.get("_quantization_metadata") {
+            let parsed = if let Some(s) = qmeta_val.as_str() {
+                serde_json::from_str::<serde_json::Value>(s).ok()
+            } else {
+                Some(qmeta_val.clone())
+            };
+            if let Some(layer_val) = parsed
+                .as_ref()
+                .and_then(|v| v.get("layers"))
+                .and_then(|l| l.get(prefix))
+            {
+                let cfg: ComfyQuantConfig =
+                    serde_json::from_value(layer_val.clone()).map_err(|e| {
+                        MetalError::Safetensors(format!(
+                            "invalid _quantization_metadata entry for '{prefix}': {e}"
+                        ))
+                    })?;
+                return Ok(Some(cfg));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Loads a linear layer at `prefix` (`<prefix>.weight`, optional `<prefix>.bias`,
+    /// `<prefix>.weight_scale`, `<prefix>.comfy_quant`) directly into GPU memory.
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] if weights are missing, malformed, or unsupported.
+    pub fn load_linear(
+        &self,
+        ctx: &MetalContext,
+        prefix: &str,
+    ) -> Result<LinearWeight, MetalError> {
+        let w_key = format!("{prefix}.weight");
+        let b_key = format!("{prefix}.bias");
+        let (weight_buf, w_info) = self.load_buffer_raw(ctx, &w_key)?;
+        if w_info.shape.len() != 2 {
+            return Err(MetalError::Safetensors(format!(
+                "linear weight '{w_key}' expected 2D shape, got {:?}",
+                w_info.shape
+            )));
+        }
+        let out_features = w_info.shape[0];
+        let in_features = w_info.shape[1];
+
+        let bias = if self.tensors.contains_key(&b_key) {
+            Some(self.load_bf16_tensor(ctx, &b_key)?)
+        } else {
+            None
+        };
+
+        match w_info.dtype.as_str() {
+            "BF16" => Ok(LinearWeight::Bf16 {
+                weight: weight_buf,
+                bias,
+                in_features,
+                out_features,
+            }),
+            "I8" => {
+                let scale_key = format!("{prefix}.weight_scale");
+                let scale_buf = self.load_rowwise_scale_f32(ctx, &scale_key, out_features)?;
+                let convrot_group_size = match self.parse_comfy_quant(prefix)? {
+                    Some(cfg) => match cfg.to_quant_format()? {
+                        QuantFormat::Int8ConvRot { group_size } => Some(group_size),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                Ok(LinearWeight::Int8 {
+                    weight: weight_buf,
+                    scale: scale_buf,
+                    bias,
+                    in_features,
+                    out_features,
+                    convrot_group_size,
+                })
+            }
+            other => Err(MetalError::Safetensors(format!(
+                "unsupported linear weight dtype '{other}' for '{w_key}'"
+            ))),
+        }
+    }
+
+    fn load_bf16_tensor(&self, ctx: &MetalContext, name: &str) -> Result<MetalBuffer, MetalError> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
+        match info.dtype.as_str() {
+            "BF16" => Ok(self.load_buffer_raw(ctx, name)?.0),
+            "F32" => {
+                let raw = self.read_raw_bytes(name)?;
+                let vals: Vec<bf16> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| bf16::from_f32(f32::from_le_bytes(c)))
+                    .collect();
+                ctx.buffer_from_slice(&vals)
+            }
+            other => Err(MetalError::Safetensors(format!(
+                "cannot convert tensor '{name}' dtype '{other}' to BF16"
+            ))),
+        }
+    }
+
+    fn load_rowwise_scale_f32(
+        &self,
+        ctx: &MetalContext,
+        scale_key: &str,
+        out_features: usize,
+    ) -> Result<MetalBuffer, MetalError> {
+        let info = self.tensors.get(scale_key).ok_or_else(|| {
+            MetalError::Safetensors(format!("missing scale tensor '{scale_key}'"))
+        })?;
+        let raw = self.read_raw_bytes(scale_key)?;
+        let raw_f32: Vec<f32> = match info.dtype.as_str() {
+            "F32" => raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect(),
+            "BF16" => raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| bf16::from_bits(u16::from_le_bytes(c)).to_f32())
+                .collect(),
+            other => {
+                return Err(MetalError::Safetensors(format!(
+                    "unsupported scale dtype '{other}' for '{scale_key}'"
+                )));
+            }
+        };
+
+        let normalized = if raw_f32.len() == 1 {
+            vec![raw_f32[0]; out_features]
+        } else if raw_f32.len() == out_features {
+            raw_f32
+        } else {
+            return Err(MetalError::Safetensors(format!(
+                "scale '{scale_key}' has {} elements, expected 1 or {out_features}",
+                raw_f32.len()
+            )));
+        };
+        ctx.buffer_from_slice(&normalized)
+    }
+
+    /// Produces a human- and JSON-friendly summary of the opened checkpoint(s).
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] if reading a `.comfy_quant` tensor fails.
+    pub fn inspect_summary(&self) -> Result<CheckpointSummary, MetalError> {
+        let mut total_bytes = 0u64;
+        let mut dtype_breakdown: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+        let mut comfy_quant_layers = 0usize;
+        let mut quant_formats: BTreeMap<String, usize> = BTreeMap::new();
+
+        for (name, info) in &self.tensors {
+            total_bytes = total_bytes.saturating_add(info.byte_len as u64);
+            let entry = dtype_breakdown.entry(info.dtype.clone()).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(info.byte_len as u64);
+
+            if let Some(prefix) = name.strip_suffix(".comfy_quant") {
+                comfy_quant_layers += 1;
+                if let Some(cfg) = self.parse_comfy_quant(prefix)? {
+                    let key = if cfg.convrot {
+                        format!(
+                            "{} (convrot, G={})",
+                            cfg.format,
+                            cfg.convrot_groupsize.or(cfg.group_size).unwrap_or(256)
+                        )
+                    } else {
+                        cfg.format
+                    };
+                    *quant_formats.entry(key).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut metadata_keys: Vec<String> = self.metadata.keys().cloned().collect();
+        metadata_keys.sort();
+
+        Ok(CheckpointSummary {
+            total_tensors: self.tensors.len(),
+            total_bytes,
+            dtype_breakdown,
+            comfy_quant_layers,
+            quant_formats,
+            metadata_keys,
+        })
+    }
+}
