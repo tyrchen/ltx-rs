@@ -18,6 +18,6 @@ pub use schedule::{
     TDP_DISTILLED_SIGMA_VALUES, ancestral_euler_step_f32, euler_step_f32,
 };
 pub use types::{
-    AudioLatentShape, DType, GenerationConfig, QuantFormat, SpatioTemporalScaleFactors,
-    VideoLatentShape,
+    AudioLatentShape, DType, GenerationConfig, QualityPreset, QuantFormat,
+    SpatioTemporalScaleFactors, VideoLatentShape,
 };

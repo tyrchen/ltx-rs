@@ -89,8 +89,9 @@ fn real_vae_upscaler_and_videotoolbox_mux() {
     drop(up);
 
     // 2. Real ConvVideoDecoder on [128, 2, 8, 8] -> [9 frames, 256x256] RGB24
+    let ops = Arc::new(MetalOps::new(ctx.clone()).unwrap());
     let t1 = Instant::now();
-    let vae = ConvVideoDecoder::load(ctx.clone(), vae_ops.clone(), &paths.video_vae).unwrap();
+    let vae = ConvVideoDecoder::load(ctx.clone(), ops, vae_ops.clone(), &paths.video_vae).unwrap();
     let frames = vae.decode(&up_lat, s2).unwrap();
     println!(
         "Real ConvVideoDecoder: {:.2}s, {} frames @ {}x{}",
@@ -146,6 +147,7 @@ fn real_end_to_end_generate_mp4() {
         frame_rate: 24.0,
         two_stage: false,
         enable_audio: true,
+        ..GenerationConfig::default()
     };
     let out = ltfx_pipeline::default_outputs_dir().join("e2e_verify_ltx25.mp4");
     let meta = pipe

@@ -17,6 +17,8 @@
       <span id="gpu-badge" class="badge">Probing GPU…</span>
       <span id="nax-badge" class="badge">Metal</span>
       <span id="mem-badge" class="badge">VRAM —</span>
+      <span id="cache-badge" class="badge">Cache Cold</span>
+      <button id="evict-cache-btn" class="badge badge-btn" type="button" title="Free cached GPU model weights">Evict VRAM</button>
       <button id="models-pill" class="badge badge-btn" type="button">Models —</button>
     </div>
   </header>
@@ -44,12 +46,30 @@
         <button class="preset-chip" type="button" data-preset="space">Orbital Sunrise</button>
       </div>
 
+      <div class="field">
+        <span class="field-label">Quality / Speed Preset</span>
+        <div class="quality-presets">
+          <button class="q-preset-btn" type="button" data-qpreset="draft">
+            <strong>Draft</strong>
+            <small>384×256 · 1-Stage</small>
+          </button>
+          <button class="q-preset-btn active" type="button" data-qpreset="balanced">
+            <strong>Balanced</strong>
+            <small>768×512 · 2-Step S2</small>
+          </button>
+          <button class="q-preset-btn" type="button" data-qpreset="cinema">
+            <strong>Cinema</strong>
+            <small>1536×1024 · Full</small>
+          </button>
+        </div>
+      </div>
+
       <div class="grid-2">
         <div class="field">
           <label class="field-label" for="res-select">Base Resolution (Stage 1)</label>
           <select id="res-select">
-            <option value="256x384">256 × 384 (Fast Draft)</option>
-            <option value="512x768" selected>512 × 768 (Landscape)</option>
+            <option value="256x384" selected>256 × 384 (Fast HD)</option>
+            <option value="512x768">512 × 768 (Cinema)</option>
             <option value="768x512">768 × 512 (Portrait)</option>
             <option value="512x512">512 × 512 (Square)</option>
           </select>
@@ -77,9 +97,18 @@
         </div>
 
         <div class="field">
-          <label class="field-label">Final Output</label>
-          <div id="final-res-preview" class="readonly-pill">1024 × 1536 · 49f</div>
+          <label class="field-label" for="ctx-select">Text Context</label>
+          <select id="ctx-select">
+            <option value="256" selected>256 tokens (Fast)</option>
+            <option value="512">512 tokens (Medium)</option>
+            <option value="1024">1024 tokens (Full)</option>
+          </select>
         </div>
+      </div>
+
+      <div class="field">
+        <span class="field-label">Final Output</span>
+        <div id="final-res-preview" class="readonly-pill">512 × 768 · 49f · 2-step S2</div>
       </div>
 
       <div class="toggles">
@@ -87,7 +116,15 @@
           <input id="two-stage-toggle" type="checkbox" checked />
           <span>
             <strong>Two-Stage ×2 Spatial Upscale</strong>
-            <small>8-step Stage 1 → x2 Latent Upscaler → 3-step refinement</small>
+            <small>8-step Stage 1 → ×2 Latent Upscaler → Stage 2 refinement</small>
+          </span>
+        </label>
+
+        <label class="toggle-row">
+          <input id="fast-stage2-toggle" type="checkbox" checked />
+          <span>
+            <strong>Fast 2-Step Stage-2 Refinement</strong>
+            <small>Official TDP 2-step schedule (~33% faster Stage 2)</small>
           </span>
         </label>
 

@@ -18,6 +18,7 @@ pub struct MetalOps {
     ctx: Arc<MetalContext>,
     dummy_buf: MetalBuffer,
     fwht_block_bf16: Pso,
+    gelu_fwht_block_bf16: Pso,
     int8_gemv: Pso,
     int8_gemm_m3: Pso,
     int8_gemm_nax_32: Option<Pso>,
@@ -69,6 +70,7 @@ impl MetalOps {
         let use_nax = ctx.supports_nax();
         Ok(Self {
             fwht_block_bf16: ctx.pipeline("fwht_block_bf16")?,
+            gelu_fwht_block_bf16: ctx.pipeline("gelu_fwht_block_bf16")?,
             int8_gemv: ctx.pipeline("int8_gemv")?,
             int8_gemm_m3: ctx.pipeline("int8_gemm_m3")?,
             int8_gemm_nax_32: if use_nax {
@@ -170,6 +172,52 @@ impl MetalOps {
         let g_u = to_u32("fwht_block.g", group_size)?;
 
         batch.set_pipeline(&self.fwht_block_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, y);
+        batch.set_bytes(2, &m_u);
+        batch.set_bytes(3, &k_u);
+        batch.set_bytes(4, &g_u);
+
+        let tg_x = (group_size / 2).clamp(32, 256);
+        batch.dispatch_threadgroups((k / group_size, m, 1), (tg_x, 1, 1));
+        Ok(())
+    }
+
+    /// Fused `gelu_approx` + block-wise normalized Regular Hadamard Transform (`clade:DES-421` P1.2).
+    /// Eliminates the intermediate DRAM round-trip between FFN GELU and ConvRot `ff_out`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if `group_size` is invalid or does not divide `k`.
+    pub fn gelu_fwht_block(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        y: BufferSlice<'_>,
+        m: usize,
+        k: usize,
+        group_size: usize,
+    ) -> Result<(), MetalError> {
+        if !group_size.is_power_of_two() || !(2..=1024).contains(&group_size) {
+            return Err(MetalError::Shape(format!(
+                "gelu_fwht_block: unsupported group_size {group_size}"
+            )));
+        }
+        if !k.is_multiple_of(group_size) {
+            return Err(MetalError::Shape(format!(
+                "gelu_fwht_block: k={k} is not divisible by group_size={group_size}"
+            )));
+        }
+        check_bf16_bounds("gelu_fwht_block.x", x, m, k)?;
+        check_bf16_bounds("gelu_fwht_block.y", y, m, k)?;
+        if m == 0 || k == 0 {
+            return Ok(());
+        }
+
+        let m_u = to_u32("gelu_fwht_block.m", m)?;
+        let k_u = to_u32("gelu_fwht_block.k", k)?;
+        let g_u = to_u32("gelu_fwht_block.g", group_size)?;
+
+        batch.set_pipeline(&self.gelu_fwht_block_bf16);
         batch.set_slice(0, x);
         batch.set_slice(1, y);
         batch.set_bytes(2, &m_u);
@@ -1164,7 +1212,7 @@ impl MetalOps {
             batch.set_bytes(8, &d_u);
             batch.set_bytes(9, &scale);
             batch.set_bytes(10, &causal_u);
-            batch.dispatch_threadgroups((num_heads, l_q.div_ceil(16), 1), (128, 1, 1));
+            batch.dispatch_threadgroups((num_heads, l_q.div_ceil(32), 1), (128, 1, 1));
         } else {
             batch.set_pipeline(&self.flash_sdpa_bf16_m3);
             batch.set_slice(0, q);

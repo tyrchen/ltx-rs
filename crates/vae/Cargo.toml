@@ -10,6 +10,7 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+half.workspace = true
 ltfx-core.workspace = true
 ltfx-metal-runtime.workspace = true
 serde.workspace = true

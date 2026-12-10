@@ -347,6 +347,31 @@ impl MetalBuffer {
         BufferSlice::whole(self)
     }
 
+    /// Returns a checked sub-range [`BufferSlice`] starting at `byte_offset` with length `byte_len`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if `byte_offset + byte_len > self.byte_len()`.
+    pub fn subslice(
+        &self,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<BufferSlice<'_>, MetalError> {
+        let end = byte_offset
+            .checked_add(byte_len)
+            .ok_or_else(|| MetalError::Shape("subslice offset overflow".to_owned()))?;
+        if end > self.byte_len {
+            return Err(MetalError::Shape(format!(
+                "subslice out of bounds: offset={byte_offset} len={byte_len} cap={}",
+                self.byte_len
+            )));
+        }
+        Ok(BufferSlice {
+            buffer: self,
+            offset: byte_offset,
+            len: byte_len,
+        })
+    }
+
     /// Exposes the raw `MTLBuffer` protocol object inside this crate.
     pub(crate) fn raw(&self) -> &ProtocolObject<dyn MTLBuffer> {
         &self.raw

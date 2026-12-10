@@ -10,8 +10,8 @@ use thiserror::Error;
 pub use models::{
     ModelComponentStatus, ModelPaths, ModelRegistry, default_models_dir, default_outputs_dir,
 };
-pub use muxer::{mux_mp4, write_wav_stereo_16bit};
-pub use pipeline::{GenerationMetadata, LtxPipeline, ProgressEvent};
+pub use muxer::{StreamingMp4Muxer, mux_mp4, write_wav_stereo_16bit};
+pub use pipeline::{CacheStatus, GenerationMetadata, LtxPipeline, ProgressEvent, ResidencyPolicy};
 
 /// Errors raised by `ltfx-pipeline`.
 #[derive(Debug, Error)]

@@ -112,6 +112,25 @@ impl AdaLayerNormSingle {
     }
 }
 
+/// Appends a slice-summed per-block modulation vector `(table[row] + ada_proj[row])` into a
+/// contiguous host BF16 pack and returns its byte offset within the pack buffer.
+#[inline]
+pub fn pack_mod_vec(
+    pack: &mut Vec<bf16>,
+    table: &[f32],
+    ada_proj: &[f32],
+    row_idx: usize,
+    dim: usize,
+) -> usize {
+    let byte_offset = pack.len() * 2;
+    let off = row_idx * dim;
+    pack.reserve(dim);
+    for d in 0..dim {
+        pack.push(bf16::from_f32(table[off + d] + ada_proj[off + d]));
+    }
+    byte_offset
+}
+
 /// Uploads a slice-summed per-block modulation vector `(table[row] + ada_proj[row])` as a
 /// `[dim]` BF16 GPU buffer.
 ///

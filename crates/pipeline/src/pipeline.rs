@@ -4,15 +4,15 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ltfx_core::{
     ANCESTRAL_ETA, ANCESTRAL_NOISE_SEED_OFFSET, ANCESTRAL_S_NOISE,
     ANCESTRAL_STAGE_2_NOISE_SEED_OFFSET, AudioLatentShape, DISTILLED_SIGMA_VALUES,
-    GenerationConfig, STAGE_2_DISTILLED_SIGMA_VALUES, SpatioTemporalScaleFactors, VideoLatentShape,
-    ancestral_euler_step_f32,
+    GenerationConfig, STAGE_2_DISTILLED_SIGMA_VALUES, SpatioTemporalScaleFactors,
+    TDP_DISTILLED_SIGMA_VALUES, VideoLatentShape, ancestral_euler_step_f32,
 };
 use ltfx_dit::LtxDitModel;
 use ltfx_gemma::GemmaTextEncoder;
@@ -20,7 +20,7 @@ use ltfx_metal_runtime::{MetalContext, MetalOps, VaeMetalOps};
 use ltfx_vae::{AudioVaeVocoder, ConvVideoDecoder, SpatialLatentUpsampler};
 use serde::{Deserialize, Serialize};
 
-use crate::{ModelRegistry, PipelineError, mux_mp4};
+use crate::{ModelRegistry, PipelineError, StreamingMp4Muxer};
 
 /// Real-time structured progress event emitted for CLI logging and Web Studio SSE telemetry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,13 +72,59 @@ pub struct GenerationMetadata {
     pub created_at: u64,
 }
 
-/// Three-stage orchestrator executing Stage A (Gemma 4 12B) -> Drop -> Stage B (22B DiT) -> Drop
-/// -> Stage C (Video/Audio VAE + VideoToolbox MP4 Mux).
+/// Adaptive GPU weight residency caching policy (`clade:DES-421` P0.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResidencyPolicy {
+    /// Strict three-stage load-and-drop (peak <= 20 GiB, default for one-shot CLI).
+    None,
+    /// Keep 22B DiT + Video/Audio VAE + Upscaler hot (~22.3 GiB); load/drop Gemma on demand.
+    DitAndVae,
+    /// Keep all models hot (~36.8 GiB) for zero cold-load latency on >= 48 GiB unified memory.
+    All,
+    /// Automatically choose based on `MTLDevice::recommendedMaxWorkingSetSize`.
+    Auto,
+}
+
+/// Snapshot of currently resident cached models for Studio telemetry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheStatus {
+    /// Effective resolved residency policy.
+    pub policy: ResidencyPolicy,
+    /// Whether Gemma 4 12B is resident in cache.
+    pub gemma_loaded: bool,
+    /// Whether 22B DiT is resident in cache.
+    pub dit_loaded: bool,
+    /// Whether Video VAE is resident in cache.
+    pub video_vae_loaded: bool,
+    /// Whether Audio VAE + BigVGAN v2 is resident in cache.
+    pub audio_vae_loaded: bool,
+    /// Whether x2 Spatial Latent Upsampler is resident in cache.
+    pub upscaler_loaded: bool,
+}
+
+type VaeChannelStats = (Vec<f32>, Vec<f32>);
+type StageBOutput = (Vec<f32>, VideoLatentShape, Option<Vec<f32>>);
+
+#[derive(Default)]
+struct ModelCache {
+    gemma: Option<GemmaTextEncoder>,
+    dit: Option<LtxDitModel>,
+    video_vae: Option<ConvVideoDecoder>,
+    audio_vae: Option<AudioVaeVocoder>,
+    upscaler: Option<SpatialLatentUpsampler>,
+    video_vae_stats: Option<VaeChannelStats>,
+}
+
+/// Three-stage orchestrator executing Stage A (Gemma 4 12B) -> Stage B (22B DiT) -> Stage C
+/// (Video/Audio VAE + VideoToolbox MP4 Mux), with optional adaptive GPU weight caching.
 pub struct LtxPipeline {
     ctx: Arc<MetalContext>,
     ops: Arc<MetalOps>,
     vae_ops: Arc<VaeMetalOps>,
     registry: ModelRegistry,
+    policy: ResidencyPolicy,
+    cache: Mutex<ModelCache>,
 }
 
 impl std::fmt::Debug for LtxPipeline {
@@ -86,17 +132,43 @@ impl std::fmt::Debug for LtxPipeline {
         f.debug_struct("LtxPipeline")
             .field("device", &self.ctx.device_name())
             .field("nax", &self.ctx.supports_nax())
+            .field("policy", &self.policy)
             .field("models_dir", &self.registry.root())
             .finish()
     }
 }
 
 impl LtxPipeline {
-    /// Creates a new pipeline bound to `ctx` and `registry`.
+    /// Creates a new one-shot pipeline (`ResidencyPolicy::None`, strict three-stage isolation).
     ///
     /// # Errors
     /// Returns [`PipelineError::Metal`] if Metal shader pipelines fail to compile.
     pub fn new(ctx: Arc<MetalContext>, registry: ModelRegistry) -> Result<Self, PipelineError> {
+        Self::with_residency_policy(ctx, registry, ResidencyPolicy::None)
+    }
+
+    /// Creates a pipeline with an explicit [`ResidencyPolicy`] (`Auto` recommended for `ltfx serve`).
+    ///
+    /// # Errors
+    /// Returns [`PipelineError::Metal`] if Metal shader pipelines fail to compile.
+    pub fn with_residency_policy(
+        ctx: Arc<MetalContext>,
+        registry: ModelRegistry,
+        policy: ResidencyPolicy,
+    ) -> Result<Self, PipelineError> {
+        let resolved = match policy {
+            ResidencyPolicy::Auto => {
+                let max_mib = ctx.recommended_max_working_set_mib();
+                if max_mib >= 48 * 1024 {
+                    ResidencyPolicy::All
+                } else if max_mib >= 32 * 1024 {
+                    ResidencyPolicy::DitAndVae
+                } else {
+                    ResidencyPolicy::None
+                }
+            }
+            other => other,
+        };
         let ops = Arc::new(MetalOps::new(ctx.clone())?);
         let vae_ops = Arc::new(VaeMetalOps::new(ctx.clone())?);
         Ok(Self {
@@ -104,7 +176,36 @@ impl LtxPipeline {
             ops,
             vae_ops,
             registry,
+            policy: resolved,
+            cache: Mutex::new(ModelCache::default()),
         })
+    }
+
+    /// Evicts all cached GPU models immediately, returning reclaimed MiB.
+    pub fn evict_cache(&self) -> u64 {
+        let before = self.ctx.current_allocated_bytes();
+        if let Ok(mut guard) = self.cache.lock() {
+            *guard = ModelCache::default();
+        }
+        let after = self.ctx.current_allocated_bytes();
+        (before.saturating_sub(after) as u64) / (1024 * 1024)
+    }
+
+    /// Returns a snapshot of which models are currently warm in unified memory.
+    #[must_use]
+    pub fn cache_status(&self) -> CacheStatus {
+        let guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        CacheStatus {
+            policy: self.policy,
+            gemma_loaded: guard.gemma.is_some(),
+            dit_loaded: guard.dit.is_some(),
+            video_vae_loaded: guard.video_vae.is_some(),
+            audio_vae_loaded: guard.audio_vae.is_some(),
+            upscaler_loaded: guard.upscaler.is_some(),
+        }
     }
 
     /// Underlying [`MetalContext`].
@@ -165,18 +266,61 @@ impl LtxPipeline {
             None
         };
 
-        // --------------------------------------------------------------------
-        // Stage A: Gemma 4 12B Text Encoder (~15.4 GiB Residency -> Drop)
-        // --------------------------------------------------------------------
-        emit(
-            &mut on_progress,
-            "stage_a_gemma",
-            0,
-            1,
-            2.0,
-            "Loading Gemma 4 12B INT8-ConvRot text encoder...".to_owned(),
+        let cache_gemma = self.policy == ResidencyPolicy::All;
+        let cache_dit_vae = matches!(
+            self.policy,
+            ResidencyPolicy::All | ResidencyPolicy::DitAndVae
         );
-        let encoded_prompt = {
+
+        // --------------------------------------------------------------------
+        // Stage A: Gemma 4 12B Text Encoder (~14.5 GiB Residency)
+        // --------------------------------------------------------------------
+        let encoded_prompt = if cache_gemma {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.gemma.is_none() {
+                emit(
+                    &mut on_progress,
+                    "stage_a_gemma",
+                    0,
+                    1,
+                    2.0,
+                    "Loading Gemma 4 12B INT8-ConvRot text encoder (warming cache)...".to_owned(),
+                );
+                guard.gemma = Some(GemmaTextEncoder::load(
+                    self.ctx.clone(),
+                    self.ops.clone(),
+                    &paths.gemma,
+                )?);
+            }
+            let Some(gemma) = guard.gemma.as_ref() else {
+                unreachable!()
+            };
+            emit(
+                &mut on_progress,
+                "stage_a_gemma",
+                1,
+                1,
+                8.0,
+                format!(
+                    "Encoding prompt on {} (warm cache, ctx={}, {:.1} GiB resident)...",
+                    self.ctx.device_name(),
+                    cfg.text_context_len,
+                    gemma.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
+                ),
+            );
+            gemma.encode_prompt_with_len(prompt, cfg.text_context_len)?
+        } else {
+            emit(
+                &mut on_progress,
+                "stage_a_gemma",
+                0,
+                1,
+                2.0,
+                "Loading Gemma 4 12B INT8-ConvRot text encoder...".to_owned(),
+            );
             let gemma = GemmaTextEncoder::load(self.ctx.clone(), self.ops.clone(), &paths.gemma)?;
             emit(
                 &mut on_progress,
@@ -185,36 +329,29 @@ impl LtxPipeline {
                 1,
                 8.0,
                 format!(
-                    "Encoding prompt on {} ({:.1} GiB resident)...",
+                    "Encoding prompt on {} (ctx={}, {:.1} GiB resident)...",
                     self.ctx.device_name(),
+                    cfg.text_context_len,
                     gemma.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
                 ),
             );
-            gemma.encode_prompt(prompt)?
+            gemma.encode_prompt_with_len(prompt, cfg.text_context_len)?
         };
-        // `gemma` is now dropped, freeing ~15.4 GiB before loading the 22B DiT!
 
         // --------------------------------------------------------------------
-        // Stage B: 22B Dual-Stream DiT (~21.5 GiB Residency -> Drop)
+        // Stage B: 22B Dual-Stream DiT (~19.7 GiB Residency)
         // --------------------------------------------------------------------
-        emit(
-            &mut on_progress,
-            "stage_b_dit_s1",
-            0,
-            8,
-            15.0,
-            "Loading LTX-2.5 22B Distilled INT8-ConvRot DiT...".to_owned(),
-        );
-
-        let (final_v_lat_cthw, final_v_shape, final_a_lat_tc) = {
-            let dit = LtxDitModel::load(self.ctx.clone(), self.ops.clone(), &paths.dit)?;
+        let run_stage_b = |dit: &LtxDitModel,
+                           upscaler_cache: Option<&mut Option<SpatialLatentUpsampler>>,
+                           stats_cache: Option<&mut Option<VaeChannelStats>>,
+                           on_progress: &mut F|
+         -> Result<StageBOutput, PipelineError> {
             let (v_ctx, a_ctx) = dit.prepare_text_contexts(
                 &encoded_prompt.video_features,
                 &encoded_prompt.audio_features,
                 &encoded_prompt.attention_mask,
             )?;
 
-            // Initialize Stage-1 Gaussian noise.
             let mut rng = GaussianRng::new(cfg.seed);
             let mut v_lat = rng.randn_vec(v_shape_s1.num_tokens() * 128);
             let mut a_lat = a_shape.map(|s| rng.randn_vec(s.num_tokens() * s.dit_channels()));
@@ -225,13 +362,20 @@ impl LtxPipeline {
             let mut v_next = vec![0.0_f32; v_lat.len()];
             let mut a_next = a_lat.as_ref().map(|a| vec![0.0_f32; a.len()]);
 
+            let mut s1_ws = dit.create_workspace(
+                v_shape_s1,
+                if cfg.enable_audio { a_shape } else { None },
+                encoded_prompt.seq_len,
+                f64::from(cfg.frame_rate),
+            )?;
+
             for step in 0..s1_steps {
                 let sigma = DISTILLED_SIGMA_VALUES[step];
                 let sigma_next = DISTILLED_SIGMA_VALUES[step + 1];
                 let pct = 18.0
                     + (step as f32 / s1_steps as f32) * (if cfg.two_stage { 42.0 } else { 62.0 });
                 emit(
-                    &mut on_progress,
+                    on_progress,
                     "stage_b_dit_s1",
                     step + 1,
                     s1_steps,
@@ -242,16 +386,13 @@ impl LtxPipeline {
                     ),
                 );
 
-                let out = dit.forward_step(
+                let out = dit.forward_step_with_workspace(
+                    &mut s1_ws,
                     &v_lat,
-                    v_shape_s1,
                     a_lat.as_deref(),
-                    a_shape,
                     &v_ctx,
                     if cfg.enable_audio { Some(&a_ctx) } else { None },
-                    encoded_prompt.seq_len,
                     f64::from(sigma),
-                    f64::from(cfg.frame_rate),
                 )?;
 
                 let v_eps = s1_noise_rng.randn_vec(v_lat.len());
@@ -291,30 +432,53 @@ impl LtxPipeline {
 
             if cfg.two_stage {
                 emit(
-                    &mut on_progress,
+                    on_progress,
                     "stage_b_upscale",
                     1,
                     1,
                     62.0,
                     "Running x2 Spatial Latent Upscaler...".to_owned(),
                 );
-                let (up_cthw, v_shape_s2) = {
-                    let (mean, std) = ConvVideoDecoder::read_per_channel_stats(&paths.video_vae)?;
-                    let unnorm_s1 = apply_channel_stats(&v_cthw_s1, v_shape_s1, &mean, &std, false);
-                    let upsampler = SpatialLatentUpsampler::load(
+                let (mean, std) = if let Some(sc) = stats_cache {
+                    if sc.is_none() {
+                        *sc = Some(ConvVideoDecoder::read_per_channel_stats(&paths.video_vae)?);
+                    }
+                    sc.clone()
+                        .unwrap_or_else(|| (vec![0.0; 128], vec![1.0; 128]))
+                } else {
+                    ConvVideoDecoder::read_per_channel_stats(&paths.video_vae)?
+                };
+                let unnorm_s1 = apply_channel_stats(&v_cthw_s1, v_shape_s1, &mean, &std, false);
+                let (up_unnorm, v_shape_s2) = if let Some(uc) = upscaler_cache {
+                    if uc.is_none() {
+                        *uc = Some(SpatialLatentUpsampler::load(
+                            self.ctx.clone(),
+                            self.vae_ops.clone(),
+                            &paths.spatial_upscaler,
+                        )?);
+                    }
+                    let Some(up) = uc.as_ref() else {
+                        unreachable!()
+                    };
+                    up.upsample(&unnorm_s1, v_shape_s1)?
+                } else {
+                    let up = SpatialLatentUpsampler::load(
                         self.ctx.clone(),
                         self.vae_ops.clone(),
                         &paths.spatial_upscaler,
                     )?;
-                    let (up_unnorm, shape_s2) = upsampler.upsample(&unnorm_s1, v_shape_s1)?;
-                    let up_norm = apply_channel_stats(&up_unnorm, shape_s2, &mean, &std, true);
-                    (up_norm, shape_s2)
+                    up.upsample(&unnorm_s1, v_shape_s1)?
                 };
+                let up_cthw = apply_channel_stats(&up_unnorm, v_shape_s2, &mean, &std, true);
 
-                // Re-noise upscaled latent to STAGE_2_DISTILLED_SIGMA_VALUES[0]
                 let mut s2_rng =
                     GaussianRng::new(cfg.seed.wrapping_add(ANCESTRAL_STAGE_2_NOISE_SEED_OFFSET));
-                let s2_init_sigma = STAGE_2_DISTILLED_SIGMA_VALUES[0];
+                let s2_sigmas: &[f32] = if cfg.fast_stage2 {
+                    &TDP_DISTILLED_SIGMA_VALUES
+                } else {
+                    &STAGE_2_DISTILLED_SIGMA_VALUES
+                };
+                let s2_init_sigma = s2_sigmas[0];
                 let clean_tokens = cthw_to_tokens(&up_cthw, v_shape_s2);
                 let init_eps = s2_rng.randn_vec(clean_tokens.len());
                 let mut v_s2: Vec<f32> = clean_tokens
@@ -323,14 +487,22 @@ impl LtxPipeline {
                     .map(|(&c, &e)| (1.0 - s2_init_sigma) * c + s2_init_sigma * e)
                     .collect();
                 let mut v_s2_next = vec![0.0_f32; v_s2.len()];
-                let s2_steps = STAGE_2_DISTILLED_SIGMA_VALUES.len() - 1;
+                let s2_steps = s2_sigmas.len() - 1;
+
+                drop(s1_ws);
+                let mut s2_ws = dit.create_workspace(
+                    v_shape_s2,
+                    None,
+                    encoded_prompt.seq_len,
+                    f64::from(cfg.frame_rate),
+                )?;
 
                 for step in 0..s2_steps {
-                    let sigma = STAGE_2_DISTILLED_SIGMA_VALUES[step];
-                    let sigma_next = STAGE_2_DISTILLED_SIGMA_VALUES[step + 1];
+                    let sigma = s2_sigmas[step];
+                    let sigma_next = s2_sigmas[step + 1];
                     let pct = 64.0 + (step as f32 / s2_steps as f32) * 18.0;
                     emit(
-                        &mut on_progress,
+                        on_progress,
                         "stage_b_dit_s2",
                         step + 1,
                         s2_steps,
@@ -340,16 +512,13 @@ impl LtxPipeline {
                             step + 1
                         ),
                     );
-                    let out = dit.forward_step(
+                    let out = dit.forward_step_with_workspace(
+                        &mut s2_ws,
                         &v_s2,
-                        v_shape_s2,
-                        None,
                         None,
                         &v_ctx,
                         None,
-                        encoded_prompt.seq_len,
                         f64::from(sigma),
-                        f64::from(cfg.frame_rate),
                     )?;
                     let eps = s2_rng.randn_vec(v_s2.len());
                     ancestral_euler_step_f32(
@@ -364,47 +533,165 @@ impl LtxPipeline {
                     )?;
                     std::mem::swap(&mut v_s2, &mut v_s2_next);
                 }
-                (tokens_to_cthw(&v_s2, v_shape_s2), v_shape_s2, a_lat)
+                Ok((tokens_to_cthw(&v_s2, v_shape_s2), v_shape_s2, a_lat))
             } else {
-                (v_cthw_s1, v_shape_s1, a_lat)
+                Ok((v_cthw_s1, v_shape_s1, a_lat))
             }
         };
-        // `dit` is now dropped, freeing ~21.5 GiB before VAE decoding!
+
+        let (final_v_lat_cthw, final_v_shape, final_a_lat_tc) = if cache_dit_vae {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.dit.is_none() {
+                emit(
+                    &mut on_progress,
+                    "stage_b_dit_s1",
+                    0,
+                    8,
+                    15.0,
+                    "Loading LTX-2.5 22B Distilled INT8-ConvRot DiT (warming cache)...".to_owned(),
+                );
+                guard.dit = Some(LtxDitModel::load(
+                    self.ctx.clone(),
+                    self.ops.clone(),
+                    &paths.dit,
+                )?);
+            }
+            let ModelCache {
+                dit,
+                upscaler,
+                video_vae_stats,
+                ..
+            } = &mut *guard;
+            let Some(dit_ref) = dit.as_ref() else {
+                unreachable!()
+            };
+            run_stage_b(
+                dit_ref,
+                Some(upscaler),
+                Some(video_vae_stats),
+                &mut on_progress,
+            )?
+        } else {
+            emit(
+                &mut on_progress,
+                "stage_b_dit_s1",
+                0,
+                8,
+                15.0,
+                "Loading LTX-2.5 22B Distilled INT8-ConvRot DiT...".to_owned(),
+            );
+            let dit = LtxDitModel::load(self.ctx.clone(), self.ops.clone(), &paths.dit)?;
+            run_stage_b(&dit, None, None, &mut on_progress)?
+        };
 
         // --------------------------------------------------------------------
-        // Stage C: Video VAE Decode + Audio VAE/BigVGAN v2 + VideoToolbox MP4
+        // Stage C: Audio VAE/BigVGAN v2 -> Streaming Video VAE + VideoToolbox MP4
         // --------------------------------------------------------------------
+        let decoded_audio =
+            if let (Some(a_lat), Some(ashape)) = (final_a_lat_tc.as_deref(), a_shape) {
+                emit(
+                    &mut on_progress,
+                    "stage_c_decode",
+                    1,
+                    2,
+                    84.0,
+                    "Decoding stereo 48 kHz audio (AudioVAE + BigVGAN v2)...".to_owned(),
+                );
+                if cache_dit_vae {
+                    let mut guard = self
+                        .cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if guard.audio_vae.is_none() {
+                        guard.audio_vae = Some(AudioVaeVocoder::load(
+                            self.ctx.clone(),
+                            self.vae_ops.clone(),
+                            &paths.audio_vae,
+                        )?);
+                    }
+                    let Some(avae) = guard.audio_vae.as_ref() else {
+                        unreachable!()
+                    };
+                    Some(avae.decode(a_lat, ashape)?)
+                } else {
+                    let avae = AudioVaeVocoder::load(
+                        self.ctx.clone(),
+                        self.vae_ops.clone(),
+                        &paths.audio_vae,
+                    )?;
+                    Some(avae.decode(a_lat, ashape)?)
+                }
+            } else {
+                None
+            };
+
         emit(
             &mut on_progress,
             "stage_c_decode",
-            1,
             2,
-            84.0,
-            "Decoding video latents on Metal GPU (ConvVideoDecoder)...".to_owned(),
+            2,
+            88.0,
+            "Streaming video decode on Metal GPU -> Apple Silicon VideoToolbox...".to_owned(),
         );
-        let decoded_frames = {
-            let vae =
-                ConvVideoDecoder::load(self.ctx.clone(), self.vae_ops.clone(), &paths.video_vae)?;
-            vae.decode(&final_v_lat_cthw, final_v_shape)?
-        };
+        if let Some(parent) = output_mp4.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let expected_w = final_v_shape.width * scale.width;
+        let expected_h = final_v_shape.height * scale.height;
+        let mut muxer = StreamingMp4Muxer::start(
+            output_mp4,
+            expected_w,
+            expected_h,
+            cfg.frame_rate,
+            decoded_audio.as_ref(),
+        )?;
+        let mut mux_err: Option<PipelineError> = None;
 
-        let decoded_audio = if let (Some(a_lat), Some(ashape)) =
-            (final_a_lat_tc.as_deref(), a_shape)
-        {
-            emit(
-                &mut on_progress,
-                "stage_c_decode",
-                2,
-                2,
-                92.0,
-                "Decoding stereo 48 kHz audio (AudioVAE + BigVGAN v2)...".to_owned(),
-            );
-            let avae =
-                AudioVaeVocoder::load(self.ctx.clone(), self.vae_ops.clone(), &paths.audio_vae)?;
-            Some(avae.decode(a_lat, ashape)?)
+        let decode_res = if cache_dit_vae {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.video_vae.is_none() {
+                guard.video_vae = Some(ConvVideoDecoder::load(
+                    self.ctx.clone(),
+                    self.ops.clone(),
+                    self.vae_ops.clone(),
+                    &paths.video_vae,
+                )?);
+            }
+            let Some(vae) = guard.video_vae.as_ref() else {
+                unreachable!()
+            };
+            vae.decode_streaming(&final_v_lat_cthw, final_v_shape, |chunk| {
+                if let Err(e) = muxer.write_rgb24(chunk) {
+                    mux_err = Some(e);
+                    return Err(ltfx_vae::VaeError::Config("muxer write failed".to_owned()));
+                }
+                Ok(())
+            })
         } else {
-            None
+            let vae = ConvVideoDecoder::load(
+                self.ctx.clone(),
+                self.ops.clone(),
+                self.vae_ops.clone(),
+                &paths.video_vae,
+            )?;
+            vae.decode_streaming(&final_v_lat_cthw, final_v_shape, |chunk| {
+                if let Err(e) = muxer.write_rgb24(chunk) {
+                    mux_err = Some(e);
+                    return Err(ltfx_vae::VaeError::Config("muxer write failed".to_owned()));
+                }
+                Ok(())
+            })
         };
+        if let Some(err) = mux_err {
+            return Err(err);
+        }
+        let (out_frames, out_height, out_width) = decode_res?;
 
         emit(
             &mut on_progress,
@@ -412,17 +699,9 @@ impl LtxPipeline {
             1,
             1,
             96.0,
-            "Encoding MP4 via Apple Silicon VideoToolbox...".to_owned(),
+            "Finalizing MP4 (+faststart) via Apple Silicon VideoToolbox...".to_owned(),
         );
-        if let Some(parent) = output_mp4.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        mux_mp4(
-            output_mp4,
-            &decoded_frames,
-            decoded_audio.as_ref(),
-            cfg.frame_rate,
-        )?;
+        muxer.finish()?;
 
         let created_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -437,9 +716,9 @@ impl LtxPipeline {
             filename,
             prompt: prompt.to_owned(),
             seed: cfg.seed,
-            width: decoded_frames.width,
-            height: decoded_frames.height,
-            num_frames: decoded_frames.num_frames,
+            width: out_width,
+            height: out_height,
+            num_frames: out_frames,
             frame_rate: cfg.frame_rate,
             two_stage: cfg.two_stage,
             enable_audio: cfg.enable_audio,

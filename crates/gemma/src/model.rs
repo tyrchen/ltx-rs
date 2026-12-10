@@ -131,6 +131,7 @@ impl GemmaTextEncoder {
         let embed_tokens = reader.load_bf16_tensor(&ctx, "model.embed_tokens.weight")?;
         residency.add_buffer(&embed_tokens);
 
+        // Sequential pread avoids MTLDevice allocation lock contention on APFS/Unified Memory.
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for (i, &attn_type) in config.layer_types.iter().enumerate() {
             let p = format!("model.layers.{i}");
@@ -253,15 +254,71 @@ impl GemmaTextEncoder {
         Ok((ids, mask))
     }
 
-    /// Tokenizes and encodes a text prompt into `(video_features, audio_features)` on GPU.
-    ///
-    /// Matches `Lightricks/LTX-2` `TOKENIZER_MAX_LENGTH = 1024` (left-padded with `pad_token_id`).
+    /// Tokenizes and encodes a text prompt into `(video_features, audio_features)` on GPU
+    /// using the default official `1024`-token context length (`TOKENIZER_MAX_LENGTH`).
     ///
     /// # Errors
     /// Returns [`GemmaError`] on tokenization or GPU execution failure.
     pub fn encode_prompt(&self, prompt: &str) -> Result<EncodedPrompt, GemmaError> {
-        let (ids, mask) = self.tokenize_left_padded(prompt, 1024, 1024)?;
-        self.encode_tokens(&ids, &mask)
+        self.encode_prompt_with_len(prompt, 1024)
+    }
+
+    /// Tokenizes and encodes a text prompt into `(video_features, audio_features)` of length
+    /// `target_seq_len` (must be a non-zero multiple of 128 for LTX-2.5 learnable registers).
+    ///
+    /// **P0.2 Exact Prefix-Trim Optimization (`clade:DES-421`)**: Because Gemma 4 is strictly
+    /// causal and masks leading `<pad>` tokens while starting RoPE position IDs at the first
+    /// valid token, executing the 48 transformer layers ONLY over the `n_valid` real tokens and
+    /// right-padding the projected features to `target_seq_len` is mathematically identical to
+    /// running all `1024` tokens, while accelerating encoding by ~10x.
+    ///
+    /// # Errors
+    /// Returns [`GemmaError`] on tokenization or GPU execution failure.
+    pub fn encode_prompt_with_len(
+        &self,
+        prompt: &str,
+        target_seq_len: usize,
+    ) -> Result<EncodedPrompt, GemmaError> {
+        let tok = self.tokenizer.as_ref().ok_or_else(|| {
+            GemmaError::Tokenizer("checkpoint does not contain embedded tokenizer_json".to_owned())
+        })?;
+        let target_len = target_seq_len.max(128).div_ceil(128) * 128;
+        let enc = tok
+            .encode(prompt, true)
+            .map_err(|e| GemmaError::Tokenizer(format!("encode failed: {e}")))?;
+        let mut raw_ids = enc.get_ids().to_vec();
+        if raw_ids.is_empty() || raw_ids[0] != self.config.bos_token_id {
+            raw_ids.insert(0, self.config.bos_token_id);
+        }
+        if raw_ids.len() > target_len {
+            raw_ids.truncate(target_len);
+        }
+
+        let valid_len = raw_ids.len();
+        let valid_mask = vec![1u32; valid_len];
+        let trimmed = self.encode_tokens(&raw_ids, &valid_mask)?;
+
+        if valid_len == target_len {
+            return Ok(trimmed);
+        }
+
+        let mut attention_mask = vec![0u32; target_len];
+        attention_mask[..valid_len].fill(1);
+
+        let mut video_features = vec![bf16::ZERO; target_len * trimmed.video_dim];
+        video_features[..valid_len * trimmed.video_dim].copy_from_slice(&trimmed.video_features);
+
+        let mut audio_features = vec![bf16::ZERO; target_len * trimmed.audio_dim];
+        audio_features[..valid_len * trimmed.audio_dim].copy_from_slice(&trimmed.audio_features);
+
+        Ok(EncodedPrompt {
+            seq_len: target_len,
+            attention_mask,
+            video_features,
+            video_dim: trimmed.video_dim,
+            audio_features,
+            audio_dim: trimmed.audio_dim,
+        })
     }
 
     /// Runs the 48-layer Gemma 4 prefill + `FeatureExtractorV2` on pre-tokenized `(token_ids, mask)`.

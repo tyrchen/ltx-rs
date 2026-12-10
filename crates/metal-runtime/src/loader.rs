@@ -517,6 +517,79 @@ impl SafetensorsReader {
         }
     }
 
+    /// Loads a 3x3x3 5D Conv3D weight `[C_out, C_in, 3, 3, 3]` + optional bias `[C_out]` in BF16
+    /// and permutes the weight to Channels-Last `[C_out, 27 * C_in]` (`(dt, dh, dw, c_in)` inner
+    /// order) as a [`LinearWeight::Bf16`] ready for `im2col_3d_nhwc_bf16` + Metal 4 NAX BF16 GEMM.
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] if the tensor is missing, not 5D 3x3x3, or incompatible dtype.
+    pub fn load_conv3d_nhwc_bf16(
+        &self,
+        ctx: &MetalContext,
+        prefix: &str,
+    ) -> Result<LinearWeight, MetalError> {
+        let w_key = format!("{prefix}.weight");
+        let b_key = format!("{prefix}.bias");
+        let info = self
+            .tensors
+            .get(&w_key)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing conv3d weight '{w_key}'")))?;
+        if info.shape.len() != 5 || info.shape[2] != 3 || info.shape[3] != 3 || info.shape[4] != 3 {
+            return Err(MetalError::Safetensors(format!(
+                "load_conv3d_nhwc_bf16 expects [C_out, C_in, 3, 3, 3] for '{w_key}', got {:?}",
+                info.shape
+            )));
+        }
+        let c_out = info.shape[0];
+        let c_in = info.shape[1];
+        let raw = self.read_raw_bytes(&w_key)?;
+        let src_bf16: Vec<bf16> = match info.dtype.as_str() {
+            "BF16" => raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| bf16::from_bits(u16::from_le_bytes(c)))
+                .collect(),
+            "F32" => raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| bf16::from_f32(f32::from_le_bytes(c)))
+                .collect(),
+            other => {
+                return Err(MetalError::Safetensors(format!(
+                    "unsupported conv3d dtype '{other}' for '{w_key}'"
+                )));
+            }
+        };
+
+        // Permute [C_out, C_in, 27] -> [C_out, 27, C_in]
+        let k_dim = 27 * c_in;
+        let mut perm = vec![bf16::ZERO; c_out * k_dim];
+        for oc in 0..c_out {
+            let src_oc = oc * c_in * 27;
+            let dst_oc = oc * k_dim;
+            for ic in 0..c_in {
+                let src_ic = src_oc + ic * 27;
+                for tap in 0..27 {
+                    perm[dst_oc + tap * c_in + ic] = src_bf16[src_ic + tap];
+                }
+            }
+        }
+        let weight = ctx.buffer_from_slice(&perm)?;
+        let bias = if self.tensors.contains_key(&b_key) {
+            Some(self.load_bf16_tensor(ctx, &b_key)?)
+        } else {
+            None
+        };
+        Ok(LinearWeight::Bf16 {
+            weight,
+            bias,
+            in_features: k_dim,
+            out_features: c_out,
+        })
+    }
+
     /// Loads an FP32 `Vec<f32>` from a tensor (auto-converting BF16 to F32 if needed).
     ///
     /// # Errors

@@ -94,6 +94,84 @@ kernel void fwht_block_bf16(
     }
 }
 
+/// P1.2 Fused `gelu_approx` + Block-wise Normalized Regular Hadamard Transform (`H_4^{\otimes k}`):
+/// Eliminates the intermediate `[M, 16384]` DRAM round-trip between FFN GELU and `ff_out` ConvRot.
+/// Grid: `(k_dim / group_size, m_dim, 1)` threadgroups.
+kernel void gelu_fwht_block_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device bfloat* y [[buffer(1)]],
+    constant uint& m_dim [[buffer(2)]],
+    constant uint& k_dim [[buffer(3)]],
+    constant uint& group_size [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_dims [[threads_per_threadgroup]]
+) {
+    uint blk = tgid.x;
+    uint row = tgid.y;
+    uint tg_size = tg_dims.x;
+    uint num_blocks = k_dim / group_size;
+    if (row >= m_dim || blk >= num_blocks) return;
+
+    threadgroup float buf[1024];
+    constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;
+
+    ulong base = (ulong)row * (ulong)k_dim + (ulong)blk * (ulong)group_size;
+    for (uint i = tid; i < group_size; i += tg_size) {
+        float v = float(x[base + i]);
+        float inner = clamp(SQRT_2_OVER_PI * (v + 0.044715f * v * v * v), -15.0f, 15.0f);
+        buf[i] = 0.5f * v * (1.0f + tanh(inner));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    bool is_pow4 = (group_size >= 4u) && ((group_size & (group_size - 1u)) == 0u) && ((group_size & 0x55555555u) != 0u);
+    if (is_pow4) {
+        uint quad_g = group_size >> 2;
+        for (uint stride = 1; stride < group_size; stride <<= 2) {
+            uint mask = stride - 1;
+            for (uint p = tid; p < quad_g; p += tg_size) {
+                uint b_idx = p / stride;
+                uint off = p & mask;
+                uint i0 = (b_idx * (stride << 2)) + off;
+                uint i1 = i0 + stride;
+                uint i2 = i1 + stride;
+                uint i3 = i2 + stride;
+                float a = buf[i0];
+                float b = buf[i1];
+                float c = buf[i2];
+                float d = buf[i3];
+                float s = (a + b) + (c + d);
+                buf[i0] = s - 2.0f * d;
+                buf[i1] = s - 2.0f * c;
+                buf[i2] = s - 2.0f * b;
+                buf[i3] = s - 2.0f * a;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        uint half_g = group_size >> 1;
+        for (uint stride = 1; stride < group_size; stride <<= 1) {
+            uint mask = stride - 1;
+            for (uint p = tid; p < half_g; p += tg_size) {
+                uint b_idx = p / stride;
+                uint off = p & mask;
+                uint i0 = (b_idx * (stride << 1)) + off;
+                uint i1 = i0 + stride;
+                float a = buf[i0];
+                float b = buf[i1];
+                buf[i0] = a + b;
+                buf[i1] = a - b;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    float inv_sqrt = rsqrt(float(group_size));
+    for (uint i = tid; i < group_size; i += tg_size) {
+        y[base + i] = bfloat(buf[i] * inv_sqrt);
+    }
+}
+
 // ============================================================================
 // INT8 Rowwise / ConvRot GEMV & GEMM (Metal 3 portable + Metal 4 NAX)
 // Y[M, N] = (X[M, K] @ W_int8[N, K]^T) * scale[N] + bias[N]
@@ -235,14 +313,14 @@ kernel void int8_gemm_m3(
 }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-/// Metal 4 NAX INT8-weight GEMM (32x32x32 tile):
-/// Streams 1-byte INT8 weights from DRAM, unpacks to `bfloat` in threadgroup SRAM,
-/// executes `mpp::tensor_ops::matmul2d` on Apple M5 Neural Accelerators with FP32
-/// accumulation, and fuses per-row `scale` + optional `bias` in the epilogue.
+/// Metal 4 NAX Direct-Device Mixed-Precision INT8-weight GEMM (32x32, dynamic_length K):
+/// Hardware NAX tensor-DMA streams 1-byte `int8_t` weights and `bfloat` activations directly
+/// from Unified Memory into Apple M5 Neural Accelerators with FP32 accumulation — ZERO
+/// threadgroup SRAM, ZERO K-loop barriers, and register-direct `scale` + `bias` epilogue!
 /// Grid: `(ceil(N / 32), ceil(M / 32), 1)` threadgroups, Threadgroup: `(128, 1, 1)`.
 kernel void int8_gemm_nax_32(
-    device const bfloat* x [[buffer(0)]],
-    device const char* w [[buffer(1)]],
+    device bfloat* x [[buffer(0)]],
+    device int8_t* w [[buffer(1)]],
     device const float* scale [[buffer(2)]],
     device const bfloat* bias [[buffer(3)]],
     device bfloat* y [[buffer(4)]],
@@ -250,108 +328,50 @@ kernel void int8_gemm_nax_32(
     constant uint& k_dim [[buffer(6)]],
     constant uint& n_dim [[buffer(7)]],
     constant uint& has_bias [[buffer(8)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint sgitg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+    uint2 tgid [[threadgroup_position_in_grid]]
 ) {
     constexpr uint BM = 32;
     constexpr uint BN = 32;
-    constexpr uint BK = 32;
 
     uint row0 = tgid.y * BM;
     uint col0 = tgid.x * BN;
     if (row0 >= m_dim || col0 >= n_dim) return;
 
-    uint tid = sgitg * 32 + lane;
-    threadgroup bfloat sA[BM * BK];
-    threadgroup bfloat sB[BN * BK];
-
     constexpr auto desc = matmul2d_descriptor(
-        int(BM), int(BN), int(BK),
+        int(BM), int(BN), dynamic_length_v<int>,
         false, true, false,
-        matmul2d_descriptor::mode::multiply_accumulate
+        matmul2d_descriptor::mode::multiply
     );
     matmul2d<desc, execution_simdgroups<4>> mm;
-    auto tA = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(sA, dextents<int, 2>(BK, BM));
-    auto tB = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(sB, dextents<int, 2>(BK, BN));
-    auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    auto tA = tensor<device bfloat, dextents<int, 2>, tensor_inline>(x, dextents<int, 2>(k_dim, m_dim));
+    auto tB = tensor<device int8_t, dextents<int, 2>, tensor_inline>(w, dextents<int, 2>(k_dim, n_dim));
+    auto sA = tA.slice(0, int(row0));
+    auto sB = tB.slice(0, int(col0));
+    auto cT = mm.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+    mm.run(sA, sB, cT);
+
     #pragma clang loop unroll(full)
     for (ushort i = 0; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) {
-            cT[i] = 0.0f;
-        }
-    }
-
-    bool full_m = (row0 + BM <= m_dim);
-    bool full_n = (col0 + BN <= n_dim);
-    bool k_vec = ((k_dim & 3u) == 0u);
-
-    for (uint k0 = 0; k0 < k_dim; k0 += BK) {
-        bool full_k = (k0 + BK <= k_dim);
-        if (full_k && k_vec) {
-            for (uint idx = tid * 4; idx < BM * BK; idx += 128 * 4) {
-                uint r = idx / BK;
-                uint c = idx % BK;
-                uint gr = row0 + r;
-                uint gn = col0 + r;
-                if (full_m || gr < m_dim) {
-                    *reinterpret_cast<threadgroup bfloat4*>(sA + idx) =
-                        *reinterpret_cast<device const bfloat4*>(x + (ulong)gr * (ulong)k_dim + (ulong)(k0 + c));
-                } else {
-                    *reinterpret_cast<threadgroup bfloat4*>(sA + idx) = bfloat4(bfloat(0.0f));
-                }
-                if (full_n || gn < n_dim) {
-                    char4 wb = *reinterpret_cast<device const char4*>(w + (ulong)gn * (ulong)k_dim + (ulong)(k0 + c));
-                    *reinterpret_cast<threadgroup bfloat4*>(sB + idx) =
-                        bfloat4(bfloat(wb.x), bfloat(wb.y), bfloat(wb.z), bfloat(wb.w));
-                } else {
-                    *reinterpret_cast<threadgroup bfloat4*>(sB + idx) = bfloat4(bfloat(0.0f));
-                }
+            auto coord = cT.get_multidimensional_index(i);
+            uint gc = col0 + uint(coord[0]);
+            uint gr = row0 + uint(coord[1]);
+            if (gr < m_dim && gc < n_dim) {
+                float val = cT[i] * scale[gc];
+                if (has_bias != 0) val += float(bias[gc]);
+                y[(ulong)gr * (ulong)n_dim + (ulong)gc] = bfloat(val);
             }
-        } else {
-            for (uint idx = tid; idx < BM * BK; idx += 128) {
-                uint r = idx / BK;
-                uint c = idx % BK;
-                uint gr = row0 + r;
-                uint gn = col0 + r;
-                uint gk = k0 + c;
-                sA[idx] = (gr < m_dim && gk < k_dim)
-                    ? x[(ulong)gr * (ulong)k_dim + (ulong)gk]
-                    : bfloat(0.0f);
-                sB[idx] = (gn < n_dim && gk < k_dim)
-                    ? bfloat(w[(ulong)gn * (ulong)k_dim + (ulong)gk])
-                    : bfloat(0.0f);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        mm.run(tA, tB, cT);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    threadgroup float sC[BM * BN];
-    auto tC = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(sC, dextents<int, 2>(BN, BM));
-    cT.store(tC);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint idx = tid; idx < BM * BN; idx += 128) {
-        uint r = idx / BN;
-        uint c = idx % BN;
-        uint gr = row0 + r;
-        uint gc = col0 + c;
-        if (gr < m_dim && gc < n_dim) {
-            float val = sC[idx] * scale[gc];
-            if (has_bias != 0) val += float(bias[gc]);
-            y[(ulong)gr * (ulong)n_dim + (ulong)gc] = bfloat(val);
         }
     }
 }
 
-/// High-throughput Metal 4 NAX INT8-weight GEMM (64x64x32 tile) for large DiT/Gemma prefill
-/// matrices (`M >= 64, N >= 64`). Doubles arithmetic intensity per byte read from Unified Memory.
+/// High-throughput Metal 4 NAX Direct-Device Mixed-Precision INT8-weight GEMM (64x64):
+/// Streams `bfloat` activations and native `int8_t` weights directly into Apple M5 NAX
+/// with ZERO threadgroup memory and ZERO K-loop barriers!
 /// Grid: `(ceil(N / 64), ceil(M / 64), 1)` threadgroups, Threadgroup: `(128, 1, 1)`.
 kernel void int8_gemm_nax_64(
-    device const bfloat* x [[buffer(0)]],
-    device const char* w [[buffer(1)]],
+    device bfloat* x [[buffer(0)]],
+    device int8_t* w [[buffer(1)]],
     device const float* scale [[buffer(2)]],
     device const bfloat* bias [[buffer(3)]],
     device bfloat* y [[buffer(4)]],
@@ -359,98 +379,39 @@ kernel void int8_gemm_nax_64(
     constant uint& k_dim [[buffer(6)]],
     constant uint& n_dim [[buffer(7)]],
     constant uint& has_bias [[buffer(8)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint sgitg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+    uint2 tgid [[threadgroup_position_in_grid]]
 ) {
     constexpr uint BM = 64;
     constexpr uint BN = 64;
-    constexpr uint BK = 32;
 
     uint row0 = tgid.y * BM;
     uint col0 = tgid.x * BN;
     if (row0 >= m_dim || col0 >= n_dim) return;
 
-    uint tid = sgitg * 32 + lane;
-    threadgroup bfloat sA[BM * BK];
-    threadgroup bfloat sB[BN * BK];
-
     constexpr auto desc = matmul2d_descriptor(
-        int(BM), int(BN), int(BK),
+        int(BM), int(BN), dynamic_length_v<int>,
         false, true, false,
-        matmul2d_descriptor::mode::multiply_accumulate
+        matmul2d_descriptor::mode::multiply
     );
     matmul2d<desc, execution_simdgroups<4>> mm;
-    auto tA = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(sA, dextents<int, 2>(BK, BM));
-    auto tB = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(sB, dextents<int, 2>(BK, BN));
-    auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    auto tA = tensor<device bfloat, dextents<int, 2>, tensor_inline>(x, dextents<int, 2>(k_dim, m_dim));
+    auto tB = tensor<device int8_t, dextents<int, 2>, tensor_inline>(w, dextents<int, 2>(k_dim, n_dim));
+    auto sA = tA.slice(0, int(row0));
+    auto sB = tB.slice(0, int(col0));
+    auto cT = mm.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+    mm.run(sA, sB, cT);
+
     #pragma clang loop unroll(full)
     for (ushort i = 0; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) {
-            cT[i] = 0.0f;
-        }
-    }
-
-    bool full_m = (row0 + BM <= m_dim);
-    bool full_n = (col0 + BN <= n_dim);
-    bool k_vec = ((k_dim & 3u) == 0u);
-
-    for (uint k0 = 0; k0 < k_dim; k0 += BK) {
-        bool full_k = (k0 + BK <= k_dim);
-        if (full_k && k_vec) {
-            for (uint idx = tid * 4; idx < BM * BK; idx += 128 * 4) {
-                uint r = idx / BK;
-                uint c = idx % BK;
-                uint gr = row0 + r;
-                uint gn = col0 + r;
-                if (full_m || gr < m_dim) {
-                    *reinterpret_cast<threadgroup bfloat4*>(sA + idx) =
-                        *reinterpret_cast<device const bfloat4*>(x + (ulong)gr * (ulong)k_dim + (ulong)(k0 + c));
-                } else {
-                    *reinterpret_cast<threadgroup bfloat4*>(sA + idx) = bfloat4(bfloat(0.0f));
-                }
-                if (full_n || gn < n_dim) {
-                    char4 wb = *reinterpret_cast<device const char4*>(w + (ulong)gn * (ulong)k_dim + (ulong)(k0 + c));
-                    *reinterpret_cast<threadgroup bfloat4*>(sB + idx) =
-                        bfloat4(bfloat(wb.x), bfloat(wb.y), bfloat(wb.z), bfloat(wb.w));
-                } else {
-                    *reinterpret_cast<threadgroup bfloat4*>(sB + idx) = bfloat4(bfloat(0.0f));
-                }
+            auto coord = cT.get_multidimensional_index(i);
+            uint gc = col0 + uint(coord[0]);
+            uint gr = row0 + uint(coord[1]);
+            if (gr < m_dim && gc < n_dim) {
+                float val = cT[i] * scale[gc];
+                if (has_bias != 0) val += float(bias[gc]);
+                y[(ulong)gr * (ulong)n_dim + (ulong)gc] = bfloat(val);
             }
-        } else {
-            for (uint idx = tid; idx < BM * BK; idx += 128) {
-                uint r = idx / BK;
-                uint c = idx % BK;
-                uint gr = row0 + r;
-                uint gn = col0 + r;
-                uint gk = k0 + c;
-                sA[idx] = (gr < m_dim && gk < k_dim)
-                    ? x[(ulong)gr * (ulong)k_dim + (ulong)gk]
-                    : bfloat(0.0f);
-                sB[idx] = (gn < n_dim && gk < k_dim)
-                    ? bfloat(w[(ulong)gn * (ulong)k_dim + (ulong)gk])
-                    : bfloat(0.0f);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        mm.run(tA, tB, cT);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    threadgroup float sC[BM * BN];
-    auto tC = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(sC, dextents<int, 2>(BN, BM));
-    cT.store(tC);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint idx = tid; idx < BM * BN; idx += 128) {
-        uint r = idx / BN;
-        uint c = idx % BN;
-        uint gr = row0 + r;
-        uint gc = col0 + c;
-        if (gr < m_dim && gc < n_dim) {
-            float val = sC[idx] * scale[gc];
-            if (has_bias != 0) val += float(bias[gc]);
-            y[(ulong)gr * (ulong)n_dim + (ulong)gc] = bfloat(val);
         }
     }
 }
@@ -587,209 +548,93 @@ kernel void bf16_gemm_m3(
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 kernel void bf16_gemm_nax_32(
-    device const bfloat* x [[buffer(0)]],
-    device const bfloat* w [[buffer(1)]],
+    device bfloat* x [[buffer(0)]],
+    device bfloat* w [[buffer(1)]],
     device const bfloat* bias [[buffer(2)]],
     device bfloat* y [[buffer(3)]],
     constant uint& m_dim [[buffer(4)]],
     constant uint& k_dim [[buffer(5)]],
     constant uint& n_dim [[buffer(6)]],
     constant uint& has_bias [[buffer(7)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint sgitg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+    uint2 tgid [[threadgroup_position_in_grid]]
 ) {
     constexpr uint BM = 32;
     constexpr uint BN = 32;
-    constexpr uint BK = 32;
 
     uint row0 = tgid.y * BM;
     uint col0 = tgid.x * BN;
     if (row0 >= m_dim || col0 >= n_dim) return;
 
-    uint tid = sgitg * 32 + lane;
-    threadgroup bfloat sA[BM * BK];
-    threadgroup bfloat sB[BN * BK];
-
     constexpr auto desc = matmul2d_descriptor(
-        int(BM), int(BN), int(BK),
+        int(BM), int(BN), dynamic_length_v<int>,
         false, true, false,
-        matmul2d_descriptor::mode::multiply_accumulate
+        matmul2d_descriptor::mode::multiply
     );
     matmul2d<desc, execution_simdgroups<4>> mm;
-    auto tA = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(sA, dextents<int, 2>(BK, BM));
-    auto tB = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(sB, dextents<int, 2>(BK, BN));
-    auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    auto tA = tensor<device bfloat, dextents<int, 2>, tensor_inline>(x, dextents<int, 2>(k_dim, m_dim));
+    auto tB = tensor<device bfloat, dextents<int, 2>, tensor_inline>(w, dextents<int, 2>(k_dim, n_dim));
+    auto sA = tA.slice(0, int(row0));
+    auto sB = tB.slice(0, int(col0));
+    auto cT = mm.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+    mm.run(sA, sB, cT);
+
     #pragma clang loop unroll(full)
     for (ushort i = 0; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) {
-            cT[i] = 0.0f;
-        }
-    }
-
-    bool full_m = (row0 + BM <= m_dim);
-    bool full_n = (col0 + BN <= n_dim);
-    bool k_vec = ((k_dim & 3u) == 0u);
-
-    for (uint k0 = 0; k0 < k_dim; k0 += BK) {
-        bool full_k = (k0 + BK <= k_dim);
-        if (full_k && k_vec) {
-            for (uint idx = tid * 4; idx < BM * BK; idx += 128 * 4) {
-                uint r = idx / BK;
-                uint c = idx % BK;
-                uint gr = row0 + r;
-                uint gn = col0 + r;
-                if (full_m || gr < m_dim) {
-                    *reinterpret_cast<threadgroup bfloat4*>(sA + idx) =
-                        *reinterpret_cast<device const bfloat4*>(x + (ulong)gr * (ulong)k_dim + (ulong)(k0 + c));
-                } else {
-                    *reinterpret_cast<threadgroup bfloat4*>(sA + idx) = bfloat4(bfloat(0.0f));
-                }
-                if (full_n || gn < n_dim) {
-                    *reinterpret_cast<threadgroup bfloat4*>(sB + idx) =
-                        *reinterpret_cast<device const bfloat4*>(w + (ulong)gn * (ulong)k_dim + (ulong)(k0 + c));
-                } else {
-                    *reinterpret_cast<threadgroup bfloat4*>(sB + idx) = bfloat4(bfloat(0.0f));
-                }
+            auto coord = cT.get_multidimensional_index(i);
+            uint gc = col0 + uint(coord[0]);
+            uint gr = row0 + uint(coord[1]);
+            if (gr < m_dim && gc < n_dim) {
+                float val = cT[i];
+                if (has_bias != 0) val += float(bias[gc]);
+                y[(ulong)gr * (ulong)n_dim + (ulong)gc] = bfloat(val);
             }
-        } else {
-            for (uint idx = tid; idx < BM * BK; idx += 128) {
-                uint r = idx / BK;
-                uint c = idx % BK;
-                uint gr = row0 + r;
-                uint gn = col0 + r;
-                uint gk = k0 + c;
-                sA[idx] = (gr < m_dim && gk < k_dim)
-                    ? x[(ulong)gr * (ulong)k_dim + (ulong)gk]
-                    : bfloat(0.0f);
-                sB[idx] = (gn < n_dim && gk < k_dim)
-                    ? w[(ulong)gn * (ulong)k_dim + (ulong)gk]
-                    : bfloat(0.0f);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        mm.run(tA, tB, cT);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    threadgroup float sC[BM * BN];
-    auto tC = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(sC, dextents<int, 2>(BN, BM));
-    cT.store(tC);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint idx = tid; idx < BM * BN; idx += 128) {
-        uint r = idx / BN;
-        uint c = idx % BN;
-        uint gr = row0 + r;
-        uint gc = col0 + c;
-        if (gr < m_dim && gc < n_dim) {
-            float val = sC[idx];
-            if (has_bias != 0) val += float(bias[gc]);
-            y[(ulong)gr * (ulong)n_dim + (ulong)gc] = bfloat(val);
         }
     }
 }
 
 kernel void bf16_gemm_nax_64(
-    device const bfloat* x [[buffer(0)]],
-    device const bfloat* w [[buffer(1)]],
+    device bfloat* x [[buffer(0)]],
+    device bfloat* w [[buffer(1)]],
     device const bfloat* bias [[buffer(2)]],
     device bfloat* y [[buffer(3)]],
     constant uint& m_dim [[buffer(4)]],
     constant uint& k_dim [[buffer(5)]],
     constant uint& n_dim [[buffer(6)]],
     constant uint& has_bias [[buffer(7)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint sgitg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+    uint2 tgid [[threadgroup_position_in_grid]]
 ) {
     constexpr uint BM = 64;
     constexpr uint BN = 64;
-    constexpr uint BK = 32;
 
     uint row0 = tgid.y * BM;
     uint col0 = tgid.x * BN;
     if (row0 >= m_dim || col0 >= n_dim) return;
 
-    uint tid = sgitg * 32 + lane;
-    threadgroup bfloat sA[BM * BK];
-    threadgroup bfloat sB[BN * BK];
-
     constexpr auto desc = matmul2d_descriptor(
-        int(BM), int(BN), int(BK),
+        int(BM), int(BN), dynamic_length_v<int>,
         false, true, false,
-        matmul2d_descriptor::mode::multiply_accumulate
+        matmul2d_descriptor::mode::multiply
     );
     matmul2d<desc, execution_simdgroups<4>> mm;
-    auto tA = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(sA, dextents<int, 2>(BK, BM));
-    auto tB = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(sB, dextents<int, 2>(BK, BN));
-    auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    auto tA = tensor<device bfloat, dextents<int, 2>, tensor_inline>(x, dextents<int, 2>(k_dim, m_dim));
+    auto tB = tensor<device bfloat, dextents<int, 2>, tensor_inline>(w, dextents<int, 2>(k_dim, n_dim));
+    auto sA = tA.slice(0, int(row0));
+    auto sB = tB.slice(0, int(col0));
+    auto cT = mm.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+    mm.run(sA, sB, cT);
+
     #pragma clang loop unroll(full)
     for (ushort i = 0; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) {
-            cT[i] = 0.0f;
-        }
-    }
-
-    bool full_m = (row0 + BM <= m_dim);
-    bool full_n = (col0 + BN <= n_dim);
-    bool k_vec = ((k_dim & 3u) == 0u);
-
-    for (uint k0 = 0; k0 < k_dim; k0 += BK) {
-        bool full_k = (k0 + BK <= k_dim);
-        if (full_k && k_vec) {
-            for (uint idx = tid * 4; idx < BM * BK; idx += 128 * 4) {
-                uint r = idx / BK;
-                uint c = idx % BK;
-                uint gr = row0 + r;
-                uint gn = col0 + r;
-                if (full_m || gr < m_dim) {
-                    *reinterpret_cast<threadgroup bfloat4*>(sA + idx) =
-                        *reinterpret_cast<device const bfloat4*>(x + (ulong)gr * (ulong)k_dim + (ulong)(k0 + c));
-                } else {
-                    *reinterpret_cast<threadgroup bfloat4*>(sA + idx) = bfloat4(bfloat(0.0f));
-                }
-                if (full_n || gn < n_dim) {
-                    *reinterpret_cast<threadgroup bfloat4*>(sB + idx) =
-                        *reinterpret_cast<device const bfloat4*>(w + (ulong)gn * (ulong)k_dim + (ulong)(k0 + c));
-                } else {
-                    *reinterpret_cast<threadgroup bfloat4*>(sB + idx) = bfloat4(bfloat(0.0f));
-                }
+            auto coord = cT.get_multidimensional_index(i);
+            uint gc = col0 + uint(coord[0]);
+            uint gr = row0 + uint(coord[1]);
+            if (gr < m_dim && gc < n_dim) {
+                float val = cT[i];
+                if (has_bias != 0) val += float(bias[gc]);
+                y[(ulong)gr * (ulong)n_dim + (ulong)gc] = bfloat(val);
             }
-        } else {
-            for (uint idx = tid; idx < BM * BK; idx += 128) {
-                uint r = idx / BK;
-                uint c = idx % BK;
-                uint gr = row0 + r;
-                uint gn = col0 + r;
-                uint gk = k0 + c;
-                sA[idx] = (gr < m_dim && gk < k_dim)
-                    ? x[(ulong)gr * (ulong)k_dim + (ulong)gk]
-                    : bfloat(0.0f);
-                sB[idx] = (gn < n_dim && gk < k_dim)
-                    ? w[(ulong)gn * (ulong)k_dim + (ulong)gk]
-                    : bfloat(0.0f);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        mm.run(tA, tB, cT);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    threadgroup float sC[BM * BN];
-    auto tC = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(sC, dextents<int, 2>(BN, BM));
-    cT.store(tC);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint idx = tid; idx < BM * BN; idx += 128) {
-        uint r = idx / BN;
-        uint c = idx % BN;
-        uint gr = row0 + r;
-        uint gc = col0 + c;
-        if (gr < m_dim && gc < n_dim) {
-            float val = sC[idx];
-            if (has_bias != 0) val += float(bias[gc]);
-            y[(ulong)gr * (ulong)n_dim + (ulong)gc] = bfloat(val);
         }
     }
 }

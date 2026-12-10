@@ -11,17 +11,27 @@ const PRESETS = {
     "Cinematic orbital view from low Earth orbit as the sun rises over the curved blue horizon, atmospheric glow illuminating swirling clouds below, subtle deep ambient hum of a spacecraft cabin, IMAX 70mm clarity.",
 };
 
+const QUALITY_PRESETS = {
+  draft: { res: "256x384", twoStage: false, fastStage2: true, ctx: "256" },
+  balanced: { res: "256x384", twoStage: true, fastStage2: true, ctx: "256" },
+  cinema: { res: "512x768", twoStage: true, fastStage2: false, ctx: "1024" },
+};
+
 const els = {
   gpuBadge: document.getElementById("gpu-badge"),
   naxBadge: document.getElementById("nax-badge"),
   memBadge: document.getElementById("mem-badge"),
+  cacheBadge: document.getElementById("cache-badge"),
+  evictCacheBtn: document.getElementById("evict-cache-btn"),
   modelsPill: document.getElementById("models-pill"),
   prompt: document.getElementById("prompt-input"),
   resSelect: document.getElementById("res-select"),
   framesSelect: document.getElementById("frames-select"),
+  ctxSelect: document.getElementById("ctx-select"),
   seedInput: document.getElementById("seed-input"),
   seedRandom: document.getElementById("seed-random"),
   twoStage: document.getElementById("two-stage-toggle"),
+  fastStage2: document.getElementById("fast-stage2-toggle"),
   audioToggle: document.getElementById("audio-toggle"),
   finalResPreview: document.getElementById("final-res-preview"),
   genBtn: document.getElementById("generate-btn"),
@@ -55,7 +65,26 @@ function updateFinalResPreview() {
   const [h, w] = els.resSelect.value.split("x").map(Number);
   const mult = els.twoStage.checked ? 2 : 1;
   const f = Number(els.framesSelect.value);
-  els.finalResPreview.textContent = `${h * mult} × ${w * mult} · ${f}f`;
+  els.fastStage2.disabled = !els.twoStage.checked;
+  const s2Label = els.twoStage.checked
+    ? els.fastStage2.checked
+      ? "2-step S2"
+      : "3-step S2"
+    : "1-stage";
+  els.finalResPreview.textContent = `${w * mult} × ${h * mult} · ${f}f · ${s2Label} · ctx ${els.ctxSelect.value}`;
+}
+
+function applyQualityPreset(name) {
+  const p = QUALITY_PRESETS[name];
+  if (!p) return;
+  els.resSelect.value = p.res;
+  els.twoStage.checked = p.twoStage;
+  els.fastStage2.checked = p.fastStage2;
+  els.ctxSelect.value = p.ctx;
+  document.querySelectorAll(".q-preset-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.qpreset === name);
+  });
+  updateFinalResPreview();
 }
 
 function showError(msg) {
@@ -87,6 +116,19 @@ async function fetchInfo() {
     const allocGiB = (info.current_allocated_mib / 1024).toFixed(1);
     const maxGiB = (info.max_working_set_mib / 1024).toFixed(1);
     els.memBadge.textContent = `GPU ${allocGiB} / ${maxGiB} GiB`;
+    if (info.cache) {
+      const loaded = [
+        info.cache.gemma_loaded,
+        info.cache.dit_loaded,
+        info.cache.video_vae_loaded,
+        info.cache.audio_vae_loaded,
+        info.cache.upscaler_loaded,
+      ].filter(Boolean).length;
+      els.cacheBadge.textContent =
+        loaded > 0 ? `Warm ${loaded}/5 (${info.cache.policy})` : `Cold (${info.cache.policy})`;
+      els.cacheBadge.className = "badge " + (loaded > 0 ? "badge-ok" : "");
+      els.evictCacheBtn.disabled = loaded === 0 || isGenerating;
+    }
   } catch (e) {
     console.error("fetchInfo failed", e);
   }
@@ -254,6 +296,8 @@ async function startGeneration() {
     frame_rate: 24.0,
     seed: Number(els.seedInput.value) || 0,
     two_stage: els.twoStage.checked,
+    fast_stage2: els.fastStage2.checked,
+    text_context_len: Number(els.ctxSelect.value) || 1024,
     enable_audio: els.audioToggle.checked,
   };
 
@@ -317,9 +361,31 @@ document.querySelectorAll(".tab").forEach((t) => {
   t.addEventListener("click", () => switchTab(t.dataset.tab));
 });
 els.modelsPill.addEventListener("click", () => switchTab("models"));
+document.querySelectorAll(".q-preset-btn").forEach((btn) => {
+  btn.addEventListener("click", () => applyQualityPreset(btn.dataset.qpreset));
+});
+els.evictCacheBtn.addEventListener("click", async () => {
+  els.evictCacheBtn.disabled = true;
+  try {
+    const res = await fetch("/api/cache/evict", { method: "POST" });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      showError(body.error || `Evict failed (HTTP ${res.status})`);
+    } else {
+      showError(null);
+      await fetchInfo();
+    }
+  } catch (e) {
+    showError(String(e));
+  } finally {
+    els.evictCacheBtn.disabled = false;
+  }
+});
 els.resSelect.addEventListener("change", updateFinalResPreview);
 els.framesSelect.addEventListener("change", updateFinalResPreview);
+els.ctxSelect.addEventListener("change", updateFinalResPreview);
 els.twoStage.addEventListener("change", updateFinalResPreview);
+els.fastStage2.addEventListener("change", updateFinalResPreview);
 els.seedRandom.addEventListener("click", () => {
   els.seedInput.value = String(Math.floor(Math.random() * 1_000_000));
 });

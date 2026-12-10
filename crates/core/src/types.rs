@@ -188,6 +188,70 @@ impl AudioLatentShape {
     }
 }
 
+/// Preconfigured speed/quality presets (`clade:DES-421` P2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityPreset {
+    /// Ultra-fast 1-stage preview (`384x256`, 256 text tokens, 8 steps).
+    Draft,
+    /// Daily HD balance (`768x512` via Stage-1 `384x256` -> x2 upscaler -> 2-step Stage 2, 256 text tokens).
+    Balanced,
+    /// Full cinema quality (`1536x1024` via Stage-1 `768x512` -> x2 upscaler -> 3-step Stage 2, 1024 text tokens).
+    Cinema,
+}
+
+impl QualityPreset {
+    /// Builds a [`GenerationConfig`] from this preset.
+    #[must_use]
+    pub const fn to_config(
+        self,
+        seed: u64,
+        num_frames: usize,
+        frame_rate: f32,
+        enable_audio: bool,
+    ) -> GenerationConfig {
+        match self {
+            Self::Draft => GenerationConfig {
+                seed,
+                stage1_height: 256,
+                stage1_width: 384,
+                num_frames,
+                frame_rate,
+                two_stage: false,
+                enable_audio,
+                text_context_len: 256,
+                fast_stage2: true,
+            },
+            Self::Balanced => GenerationConfig {
+                seed,
+                stage1_height: 256,
+                stage1_width: 384,
+                num_frames,
+                frame_rate,
+                two_stage: true,
+                enable_audio,
+                text_context_len: 256,
+                fast_stage2: true,
+            },
+            Self::Cinema => GenerationConfig {
+                seed,
+                stage1_height: 512,
+                stage1_width: 768,
+                num_frames,
+                frame_rate,
+                two_stage: true,
+                enable_audio,
+                text_context_len: 1024,
+                fast_stage2: false,
+            },
+        }
+    }
+}
+
+const fn default_text_context_len() -> usize {
+    1024
+}
+
 /// Top-level generation configuration matching LTX-2.5 Two-Stage Distilled defaults.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerationConfig {
@@ -205,6 +269,14 @@ pub struct GenerationConfig {
     pub two_stage: bool,
     /// Whether to generate synchronized stereo audio.
     pub enable_audio: bool,
+    /// Text context sequence length passed from Gemma 4 connector to DiT cross-attention
+    /// (multiple of 128; default `1024`, `256` cuts cross-attention cost by ~4x).
+    #[serde(default = "default_text_context_len")]
+    pub text_context_len: usize,
+    /// When `true`, Stage-2 refinement uses the official 2-step `TDP_DISTILLED_SIGMA_VALUES`
+    /// schedule (`[0.625, 0.4, 0.0]`) instead of the 3-step schedule (~33% faster Stage 2).
+    #[serde(default)]
+    pub fast_stage2: bool,
 }
 
 impl Default for GenerationConfig {
@@ -217,6 +289,8 @@ impl Default for GenerationConfig {
             frame_rate: 24.0,
             two_stage: true,
             enable_audio: true,
+            text_context_len: 1024,
+            fast_stage2: false,
         }
     }
 }
@@ -280,5 +354,31 @@ mod tests {
         let a = AudioLatentShape::from_duration(1, 5.04).unwrap();
         assert_eq!(a.frames, 126);
         assert_eq!(a.dit_channels(), 128);
+    }
+
+    #[test]
+    fn quality_presets_configure_expected_outputs() {
+        let draft = QualityPreset::Draft.to_config(7, 17, 24.0, true);
+        assert_eq!((draft.output_width(), draft.output_height()), (384, 256));
+        assert!(!draft.two_stage);
+        assert_eq!(draft.text_context_len, 256);
+
+        let balanced = QualityPreset::Balanced.to_config(7, 49, 24.0, true);
+        assert_eq!(
+            (balanced.output_width(), balanced.output_height()),
+            (768, 512)
+        );
+        assert!(balanced.two_stage);
+        assert!(balanced.fast_stage2);
+        assert_eq!(balanced.text_context_len, 256);
+
+        let cinema = QualityPreset::Cinema.to_config(7, 49, 24.0, true);
+        assert_eq!(
+            (cinema.output_width(), cinema.output_height()),
+            (1536, 1024)
+        );
+        assert!(cinema.two_stage);
+        assert!(!cinema.fast_stage2);
+        assert_eq!(cinema.text_context_len, 1024);
     }
 }

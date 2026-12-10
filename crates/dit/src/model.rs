@@ -8,15 +8,92 @@ use ltfx_core::{
     precompute_3d_split_rope,
 };
 use ltfx_metal_runtime::{
-    BufferSlice, CommandBatch, LinearWeight, MetalBuffer, MetalContext, MetalOps,
+    BufferSlice, CommandBatch, InflightBatch, LinearWeight, MetalBuffer, MetalContext, MetalOps,
     MetalResidencySet, SafetensorsReader, ScratchArena,
 };
 
 use crate::{
     DitError, LtxDitConfig,
-    adaln::{AdaLayerNormSingle, upload_mod_vec},
+    adaln::{AdaLayerNormSingle, pack_mod_vec},
     connector::Embeddings1DConnector,
 };
+
+/// Pre-allocated per-stage DiT GPU workspace caching RoPE tables, persistent latent/hidden
+/// buffers, a single reusable modulation pack buffer (zero per-step `MTLBuffer` allocations),
+/// and dual ping-pong [`ScratchArena`]s for pipelined async block execution (`clade:DES-421`).
+pub struct DitWorkspace {
+    video_shape: VideoLatentShape,
+    audio_shape: Option<AudioLatentShape>,
+    text_len: usize,
+    run_audio: bool,
+    v_cos: MetalBuffer,
+    v_sin: MetalBuffer,
+    v_ca_cos: Option<MetalBuffer>,
+    v_ca_sin: Option<MetalBuffer>,
+    a_cos: Option<MetalBuffer>,
+    a_sin: Option<MetalBuffer>,
+    vx_in: MetalBuffer,
+    vx: MetalBuffer,
+    vx_pre_av: MetalBuffer,
+    ax_in: Option<MetalBuffer>,
+    ax: Option<MetalBuffer>,
+    ax_pre_av: Option<MetalBuffer>,
+    v_vel_bf16: MetalBuffer,
+    a_vel_bf16: Option<MetalBuffer>,
+    mod_pack: MetalBuffer,
+    patch_arena: ScratchArena,
+    arenas: [ScratchArena; 2],
+}
+
+impl std::fmt::Debug for DitWorkspace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DitWorkspace")
+            .field("video_shape", &self.video_shape)
+            .field("audio_shape", &self.audio_shape)
+            .field("text_len", &self.text_len)
+            .field("run_audio", &self.run_audio)
+            .finish()
+    }
+}
+
+struct BlockModOffsets {
+    v_shift_msa: usize,
+    v_scale_msa: usize,
+    v_gate_msa: usize,
+    v_shift_mlp: usize,
+    v_scale_mlp: usize,
+    v_gate_mlp: usize,
+    v_q_shift: usize,
+    v_q_scale: usize,
+    v_ca_gate: usize,
+    v_k_shift: usize,
+    v_k_scale: usize,
+    audio: Option<AudioBlockModOffsets>,
+}
+
+struct AudioBlockModOffsets {
+    a_shift_msa: usize,
+    a_scale_msa: usize,
+    a_gate_msa: usize,
+    a_shift_mlp: usize,
+    a_scale_mlp: usize,
+    a_gate_mlp: usize,
+    a_q_shift: usize,
+    a_q_scale: usize,
+    a_ca_gate: usize,
+    a_k_shift: usize,
+    a_k_scale: usize,
+    v_a2v_sc: usize,
+    v_a2v_sh: usize,
+    a_a2v_sc: usize,
+    a_a2v_sh: usize,
+    a2v_gate: usize,
+    v_v2a_sc: usize,
+    v_v2a_sh: usize,
+    a_v2a_sc: usize,
+    a_v2a_sh: usize,
+    v2a_gate: usize,
+}
 
 /// Predicted video & audio velocity tensors returned by a single DiT denoising step.
 #[derive(Debug)]
@@ -44,7 +121,6 @@ impl AttentionModule {
     fn load(
         ctx: &MetalContext,
         reader: &SafetensorsReader,
-        res: &mut MetalResidencySet,
         prefix: &str,
         heads: usize,
         head_dim: usize,
@@ -55,7 +131,7 @@ impl AttentionModule {
         } else {
             None
         };
-        let m = Self {
+        Ok(Self {
             to_q: reader.load_linear(ctx, &format!("{prefix}.to_q"))?,
             to_k: reader.load_linear(ctx, &format!("{prefix}.to_k"))?,
             to_v: reader.load_linear(ctx, &format!("{prefix}.to_v"))?,
@@ -65,17 +141,19 @@ impl AttentionModule {
             to_gate_logits,
             heads,
             head_dim,
-        };
-        m.to_q.add_to_residency(res);
-        m.to_k.add_to_residency(res);
-        m.to_v.add_to_residency(res);
-        m.to_out.add_to_residency(res);
-        res.add_buffer(&m.q_norm);
-        res.add_buffer(&m.k_norm);
-        if let Some(g) = &m.to_gate_logits {
+        })
+    }
+
+    fn add_to_residency(&self, res: &mut MetalResidencySet) {
+        self.to_q.add_to_residency(res);
+        self.to_k.add_to_residency(res);
+        self.to_v.add_to_residency(res);
+        self.to_out.add_to_residency(res);
+        res.add_buffer(&self.q_norm);
+        res.add_buffer(&self.k_norm);
+        if let Some(g) = &self.to_gate_logits {
             g.add_to_residency(res);
         }
-        Ok(m)
     }
 
     /// Dispatches Self-Attention or Cross-Attention with QK-RMSNorm, optional Split-RoPE,
@@ -376,23 +454,14 @@ impl LtxDitModel {
         let av_ca_v2a_gate_adaln =
             AdaLayerNormSingle::load(&reader, &format!("{root}av_ca_v2a_gate_adaln_single"))?;
 
+        // Sequential pread avoids MTLDevice allocation lock contention on APFS/Unified Memory.
         let mut blocks = Vec::with_capacity(config.num_layers);
         for i in 0..config.num_layers {
             let bp = format!("{root}transformer_blocks.{i}");
-            let ff_in = reader.load_linear(&ctx, &format!("{bp}.ff.net.0.proj"))?;
-            let ff_out = reader.load_linear(&ctx, &format!("{bp}.ff.net.2"))?;
-            let audio_ff_in = reader.load_linear(&ctx, &format!("{bp}.audio_ff.net.0.proj"))?;
-            let audio_ff_out = reader.load_linear(&ctx, &format!("{bp}.audio_ff.net.2"))?;
-            ff_in.add_to_residency(&mut residency);
-            ff_out.add_to_residency(&mut residency);
-            audio_ff_in.add_to_residency(&mut residency);
-            audio_ff_out.add_to_residency(&mut residency);
-
             let blk = AvTransformerBlock {
                 attn1: AttentionModule::load(
                     &ctx,
                     &reader,
-                    &mut residency,
                     &format!("{bp}.attn1"),
                     config.num_attention_heads,
                     config.attention_head_dim,
@@ -400,20 +469,18 @@ impl LtxDitModel {
                 attn2: AttentionModule::load(
                     &ctx,
                     &reader,
-                    &mut residency,
                     &format!("{bp}.attn2"),
                     config.num_attention_heads,
                     config.attention_head_dim,
                 )?,
-                ff_in,
-                ff_out,
+                ff_in: reader.load_linear(&ctx, &format!("{bp}.ff.net.0.proj"))?,
+                ff_out: reader.load_linear(&ctx, &format!("{bp}.ff.net.2"))?,
                 scale_shift_table: reader.read_f32_vec(&format!("{bp}.scale_shift_table"))?,
                 prompt_scale_shift_table: reader
                     .read_f32_vec(&format!("{bp}.prompt_scale_shift_table"))?,
                 audio_attn1: AttentionModule::load(
                     &ctx,
                     &reader,
-                    &mut residency,
                     &format!("{bp}.audio_attn1"),
                     config.audio_num_attention_heads,
                     config.audio_attention_head_dim,
@@ -421,13 +488,12 @@ impl LtxDitModel {
                 audio_attn2: AttentionModule::load(
                     &ctx,
                     &reader,
-                    &mut residency,
                     &format!("{bp}.audio_attn2"),
                     config.audio_num_attention_heads,
                     config.audio_attention_head_dim,
                 )?,
-                audio_ff_in,
-                audio_ff_out,
+                audio_ff_in: reader.load_linear(&ctx, &format!("{bp}.audio_ff.net.0.proj"))?,
+                audio_ff_out: reader.load_linear(&ctx, &format!("{bp}.audio_ff.net.2"))?,
                 audio_scale_shift_table: reader
                     .read_f32_vec(&format!("{bp}.audio_scale_shift_table"))?,
                 audio_prompt_scale_shift_table: reader
@@ -435,7 +501,6 @@ impl LtxDitModel {
                 audio_to_video_attn: AttentionModule::load(
                     &ctx,
                     &reader,
-                    &mut residency,
                     &format!("{bp}.audio_to_video_attn"),
                     config.audio_num_attention_heads,
                     config.audio_attention_head_dim,
@@ -443,7 +508,6 @@ impl LtxDitModel {
                 video_to_audio_attn: AttentionModule::load(
                     &ctx,
                     &reader,
-                    &mut residency,
                     &format!("{bp}.video_to_audio_attn"),
                     config.audio_num_attention_heads,
                     config.audio_attention_head_dim,
@@ -453,6 +517,16 @@ impl LtxDitModel {
                 scale_shift_table_a2v_ca_audio: reader
                     .read_f32_vec(&format!("{bp}.scale_shift_table_a2v_ca_audio"))?,
             };
+            blk.attn1.add_to_residency(&mut residency);
+            blk.attn2.add_to_residency(&mut residency);
+            blk.ff_in.add_to_residency(&mut residency);
+            blk.ff_out.add_to_residency(&mut residency);
+            blk.audio_attn1.add_to_residency(&mut residency);
+            blk.audio_attn2.add_to_residency(&mut residency);
+            blk.audio_ff_in.add_to_residency(&mut residency);
+            blk.audio_ff_out.add_to_residency(&mut residency);
+            blk.audio_to_video_attn.add_to_residency(&mut residency);
+            blk.video_to_audio_attn.add_to_residency(&mut residency);
             blocks.push(blk);
         }
 
@@ -517,44 +591,25 @@ impl LtxDitModel {
         Ok((v_ctx, a_ctx))
     }
 
-    /// Executes a single denoising step through all 48 Dual-Stream `BasicAVTransformerBlock`s.
-    ///
-    /// - `video_latents`: `[video_tokens, 128]` FP32
-    /// - `audio_latents`: optional `[audio_tokens, 128]` FP32
-    /// - `video_ctx` / `audio_ctx`: `[text_len, 4096]` / `[text_len, 2048]` BF16 from [`Self::prepare_text_contexts`]
-    /// - `sigma`: current noise level in `[0.0, 1.0]`
+    /// Allocates a reusable [`DitWorkspace`] for a full denoising stage (Stage 1 or Stage 2),
+    /// precomputing 3D/1D Split-RoPE tables once and pre-allocating activation, modulation-pack,
+    /// and dual ping-pong [`ScratchArena`] buffers (`clade:DES-421` P0.3).
     ///
     /// # Errors
-    /// Returns [`DitError`] if shapes disagree or GPU execution fails.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub fn forward_step(
+    /// Returns [`DitError`] if RoPE shapes or GPU allocations fail.
+    pub fn create_workspace(
         &self,
-        video_latents: &[f32],
         video_shape: VideoLatentShape,
-        audio_latents: Option<&[f32]>,
         audio_shape: Option<AudioLatentShape>,
-        video_ctx: &MetalBuffer,
-        audio_ctx: Option<&MetalBuffer>,
         text_len: usize,
-        sigma: f64,
         frame_rate: f64,
-    ) -> Result<DitOutput, DitError> {
+    ) -> Result<DitWorkspace, DitError> {
         let v_tokens = video_shape.num_tokens();
         let v_dim = self.config.video_dim();
         let a_dim = self.config.audio_dim();
-        let eps = self.config.norm_eps;
-
-        if video_latents.len() != v_tokens * self.config.in_channels {
-            return Err(DitError::Config(format!(
-                "video_latents len {} != expected {}",
-                video_latents.len(),
-                v_tokens * self.config.in_channels
-            )));
-        }
-        let run_audio = audio_latents.is_some() && audio_shape.is_some() && audio_ctx.is_some();
+        let run_audio = audio_shape.is_some();
         let a_tokens = audio_shape.map_or(0, |s| s.num_tokens());
 
-        // 1. Precompute 3D Video RoPE, 1D Audio RoPE, and 1D temporal cross-modal RoPE.
         let v_positions = VideoPatchifier::new(frame_rate).build_positions(video_shape);
         let v_max = [
             self.config
@@ -588,7 +643,7 @@ impl LtxDitModel {
             .first()
             .copied()
             .unwrap_or(20.0);
-        let (v_ca_cos, v_ca_sin, a_cos, a_sin) = if run_audio {
+        let (v_ca_cos, v_ca_sin, a_cos, a_sin) = if let Some(a_sh) = audio_shape {
             let v_t_only: Vec<f64> = v_positions.iter().map(|p| p[0]).collect();
             let v_ca_rope = precompute_1d_split_rope(
                 &v_t_only,
@@ -596,14 +651,7 @@ impl LtxDitModel {
                 a_max,
                 a_dim,
             )?;
-            let a_positions = AudioPatchifier::default().build_positions(audio_shape.unwrap_or(
-                AudioLatentShape {
-                    batch: 1,
-                    channels: 8,
-                    frames: a_tokens,
-                    mel_bins: 16,
-                },
-            ));
+            let a_positions = AudioPatchifier::default().build_positions(a_sh);
             let a_rope = precompute_1d_split_rope(
                 &a_positions,
                 self.config.positional_embedding_theta,
@@ -620,7 +668,156 @@ impl LtxDitModel {
             (None, None, None, None)
         };
 
-        // 2. Evaluate AdaLN MLPs on CPU (FP32, < 0.2 ms total).
+        let vx_in = self
+            .ctx
+            .alloc_buffer(v_tokens * self.config.in_channels * 2)?;
+        let vx = self.ctx.alloc_buffer(v_tokens * v_dim * 2)?;
+        let vx_pre_av = self.ctx.alloc_buffer(v_tokens * v_dim * 2)?;
+        let v_vel_bf16 = self
+            .ctx
+            .alloc_buffer(v_tokens * self.config.out_channels * 2)?;
+
+        let (ax_in, ax, ax_pre_av, a_vel_bf16) = if run_audio {
+            (
+                Some(self.ctx.alloc_buffer(a_tokens * 128 * 2)?),
+                Some(self.ctx.alloc_buffer(a_tokens * a_dim * 2)?),
+                Some(self.ctx.alloc_buffer(a_tokens * a_dim * 2)?),
+                Some(
+                    self.ctx
+                        .alloc_buffer(a_tokens * self.config.audio_out_channels * 2)?,
+                ),
+            )
+        } else {
+            (None, None, None, None)
+        };
+
+        // Modulation pack size: per block = 11*v_dim + (if audio: 11*a_dim + 5*v_dim + 5*a_dim),
+        // plus final output norm = 2*v_dim + (if audio: 2*a_dim).
+        let per_blk_elems = 11 * v_dim + if run_audio { 16 * a_dim + 5 * v_dim } else { 0 };
+        let final_elems = 2 * v_dim + if run_audio { 2 * a_dim } else { 0 };
+        let mod_pack_bytes = (self.blocks.len() * per_blk_elems + final_elems) * 2;
+        let mod_pack = self.ctx.alloc_buffer(mod_pack_bytes.max(64))?;
+
+        let v_ff = self
+            .blocks
+            .first()
+            .map_or(v_dim * 4, |b| b.ff_in.out_features());
+        let a_ff = self
+            .blocks
+            .first()
+            .map_or(a_dim * 4, |b| b.audio_ff_in.out_features());
+        let max_ctx_elems = text_len * v_dim * 2;
+        let arena_bytes = (v_tokens * (v_dim * 28 + v_ff * 4)
+            + a_tokens * (a_dim * 28 + a_ff * 4)
+            + max_ctx_elems * 10)
+            * 2
+            + 32 * 1024 * 1024;
+        let arenas = [
+            ScratchArena::new(&self.ctx, arena_bytes)?,
+            ScratchArena::new(&self.ctx, arena_bytes)?,
+        ];
+        let patch_arena = ScratchArena::new(&self.ctx, 1024 * 1024)?;
+
+        Ok(DitWorkspace {
+            video_shape,
+            audio_shape,
+            text_len,
+            run_audio,
+            v_cos,
+            v_sin,
+            v_ca_cos,
+            v_ca_sin,
+            a_cos,
+            a_sin,
+            vx_in,
+            vx,
+            vx_pre_av,
+            ax_in,
+            ax,
+            ax_pre_av,
+            v_vel_bf16,
+            a_vel_bf16,
+            mod_pack,
+            patch_arena,
+            arenas,
+        })
+    }
+
+    /// Executes a single denoising step through all 48 Dual-Stream `BasicAVTransformerBlock`s
+    /// using a freshly allocated [`DitWorkspace`]. Prefer [`Self::create_workspace`] +
+    /// [`Self::forward_step_with_workspace`] across multi-step denoising loops.
+    ///
+    /// # Errors
+    /// Returns [`DitError`] if shapes disagree or GPU execution fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step(
+        &self,
+        video_latents: &[f32],
+        video_shape: VideoLatentShape,
+        audio_latents: Option<&[f32]>,
+        audio_shape: Option<AudioLatentShape>,
+        video_ctx: &MetalBuffer,
+        audio_ctx: Option<&MetalBuffer>,
+        text_len: usize,
+        sigma: f64,
+        frame_rate: f64,
+    ) -> Result<DitOutput, DitError> {
+        let mut ws = self.create_workspace(
+            video_shape,
+            if audio_latents.is_some() && audio_ctx.is_some() {
+                audio_shape
+            } else {
+                None
+            },
+            text_len,
+            frame_rate,
+        )?;
+        self.forward_step_with_workspace(
+            &mut ws,
+            video_latents,
+            audio_latents,
+            video_ctx,
+            audio_ctx,
+            sigma,
+        )
+    }
+
+    /// Executes a single denoising step reusing a pre-allocated [`DitWorkspace`]:
+    /// - Zero per-step `MTLBuffer` allocations (single packed modulation write)
+    /// - Cached RoPE tables
+    /// - Pipelined async `InflightBatch` submission with dual ping-pong `ScratchArena`s
+    ///
+    /// # Errors
+    /// Returns [`DitError`] if shapes disagree or GPU execution fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn forward_step_with_workspace(
+        &self,
+        ws: &mut DitWorkspace,
+        video_latents: &[f32],
+        audio_latents: Option<&[f32]>,
+        video_ctx: &MetalBuffer,
+        audio_ctx: Option<&MetalBuffer>,
+        sigma: f64,
+    ) -> Result<DitOutput, DitError> {
+        let video_shape = ws.video_shape;
+        let v_tokens = video_shape.num_tokens();
+        let v_dim = self.config.video_dim();
+        let a_dim = self.config.audio_dim();
+        let eps = self.config.norm_eps;
+        let text_len = ws.text_len;
+
+        if video_latents.len() != v_tokens * self.config.in_channels {
+            return Err(DitError::Config(format!(
+                "video_latents len {} != expected {}",
+                video_latents.len(),
+                v_tokens * self.config.in_channels
+            )));
+        }
+        let run_audio = ws.run_audio && audio_latents.is_some() && audio_ctx.is_some();
+        let a_tokens = ws.audio_shape.map_or(0, |s| s.num_tokens());
+
+        // 1. Evaluate AdaLN MLPs on CPU (FP32, < 0.2 ms) and pack ALL 48 blocks + final norm
+        //    into ONE contiguous BF16 host buffer -> single write_slice into `ws.mod_pack`.
         let t_scaled = sigma * self.config.timestep_scale_multiplier;
         let t_ca_scaled = sigma * self.config.av_ca_timestep_scale_multiplier;
         let (v_ada_proj, v_t_emb) = self.adaln_single.forward(t_scaled);
@@ -632,42 +829,310 @@ impl LtxDitModel {
         let (av_a2v_gate_ada, _) = self.av_ca_a2v_gate_adaln.forward(t_ca_scaled);
         let (av_v2a_gate_ada, _) = self.av_ca_v2a_gate_adaln.forward(t_ca_scaled);
 
-        // 3. Patchify input latents to hidden states on GPU.
-        let vx_in_bf16: Vec<bf16> = video_latents.iter().map(|&v| bf16::from_f32(v)).collect();
-        let vx_in_buf = self.ctx.buffer_from_slice(&vx_in_bf16)?;
-        let vx = self.ctx.alloc_buffer(v_tokens * v_dim * 2)?;
-        let vx_pre_av = self.ctx.alloc_buffer(v_tokens * v_dim * 2)?;
-
-        let (ax, ax_pre_av) = if let Some(a_lat) = audio_latents.filter(|_| run_audio) {
-            let ax_in_bf16: Vec<bf16> = a_lat.iter().map(|&v| bf16::from_f32(v)).collect();
-            let ax_in_buf = self.ctx.buffer_from_slice(&ax_in_bf16)?;
-            let ax_buf = self.ctx.alloc_buffer(a_tokens * a_dim * 2)?;
-            let ax_snap = self.ctx.alloc_buffer(a_tokens * a_dim * 2)?;
-            let tmp_arena = ScratchArena::new(&self.ctx, 1024 * 1024)?;
-            let b = self.ctx.begin_batch()?;
-            self.ops.linear(
-                &b,
-                &tmp_arena,
-                ax_in_buf.as_slice(),
-                &self.audio_patchify_proj,
-                ax_buf.as_slice(),
-                a_tokens,
-            )?;
-            b.commit_and_wait()?;
-            (Some(ax_buf), Some(ax_snap))
+        let mut host_pack = Vec::with_capacity(ws.mod_pack.byte_len() / 2);
+        let mut blk_offsets = Vec::with_capacity(self.blocks.len());
+        for blk in &self.blocks {
+            let v_shift_msa = pack_mod_vec(
+                &mut host_pack,
+                &blk.scale_shift_table,
+                &v_ada_proj,
+                0,
+                v_dim,
+            );
+            let v_scale_msa = pack_mod_vec(
+                &mut host_pack,
+                &blk.scale_shift_table,
+                &v_ada_proj,
+                1,
+                v_dim,
+            );
+            let v_gate_msa = pack_mod_vec(
+                &mut host_pack,
+                &blk.scale_shift_table,
+                &v_ada_proj,
+                2,
+                v_dim,
+            );
+            let v_shift_mlp = pack_mod_vec(
+                &mut host_pack,
+                &blk.scale_shift_table,
+                &v_ada_proj,
+                3,
+                v_dim,
+            );
+            let v_scale_mlp = pack_mod_vec(
+                &mut host_pack,
+                &blk.scale_shift_table,
+                &v_ada_proj,
+                4,
+                v_dim,
+            );
+            let v_gate_mlp = pack_mod_vec(
+                &mut host_pack,
+                &blk.scale_shift_table,
+                &v_ada_proj,
+                5,
+                v_dim,
+            );
+            let v_q_shift = pack_mod_vec(
+                &mut host_pack,
+                &blk.scale_shift_table,
+                &v_ada_proj,
+                6,
+                v_dim,
+            );
+            let v_q_scale = pack_mod_vec(
+                &mut host_pack,
+                &blk.scale_shift_table,
+                &v_ada_proj,
+                7,
+                v_dim,
+            );
+            let v_ca_gate = pack_mod_vec(
+                &mut host_pack,
+                &blk.scale_shift_table,
+                &v_ada_proj,
+                8,
+                v_dim,
+            );
+            let v_k_shift = pack_mod_vec(
+                &mut host_pack,
+                &blk.prompt_scale_shift_table,
+                &v_prompt_ada,
+                0,
+                v_dim,
+            );
+            let v_k_scale = pack_mod_vec(
+                &mut host_pack,
+                &blk.prompt_scale_shift_table,
+                &v_prompt_ada,
+                1,
+                v_dim,
+            );
+            let audio = if run_audio {
+                Some(AudioBlockModOffsets {
+                    a_shift_msa: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.audio_scale_shift_table,
+                        &a_ada_proj,
+                        0,
+                        a_dim,
+                    ),
+                    a_scale_msa: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.audio_scale_shift_table,
+                        &a_ada_proj,
+                        1,
+                        a_dim,
+                    ),
+                    a_gate_msa: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.audio_scale_shift_table,
+                        &a_ada_proj,
+                        2,
+                        a_dim,
+                    ),
+                    a_shift_mlp: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.audio_scale_shift_table,
+                        &a_ada_proj,
+                        3,
+                        a_dim,
+                    ),
+                    a_scale_mlp: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.audio_scale_shift_table,
+                        &a_ada_proj,
+                        4,
+                        a_dim,
+                    ),
+                    a_gate_mlp: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.audio_scale_shift_table,
+                        &a_ada_proj,
+                        5,
+                        a_dim,
+                    ),
+                    a_q_shift: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.audio_scale_shift_table,
+                        &a_ada_proj,
+                        6,
+                        a_dim,
+                    ),
+                    a_q_scale: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.audio_scale_shift_table,
+                        &a_ada_proj,
+                        7,
+                        a_dim,
+                    ),
+                    a_ca_gate: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.audio_scale_shift_table,
+                        &a_ada_proj,
+                        8,
+                        a_dim,
+                    ),
+                    a_k_shift: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.audio_prompt_scale_shift_table,
+                        &a_prompt_ada,
+                        0,
+                        a_dim,
+                    ),
+                    a_k_scale: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.audio_prompt_scale_shift_table,
+                        &a_prompt_ada,
+                        1,
+                        a_dim,
+                    ),
+                    v_a2v_sc: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.scale_shift_table_a2v_ca_video,
+                        &av_v_ss_ada,
+                        0,
+                        v_dim,
+                    ),
+                    v_a2v_sh: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.scale_shift_table_a2v_ca_video,
+                        &av_v_ss_ada,
+                        1,
+                        v_dim,
+                    ),
+                    a_a2v_sc: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.scale_shift_table_a2v_ca_audio,
+                        &av_a_ss_ada,
+                        0,
+                        a_dim,
+                    ),
+                    a_a2v_sh: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.scale_shift_table_a2v_ca_audio,
+                        &av_a_ss_ada,
+                        1,
+                        a_dim,
+                    ),
+                    a2v_gate: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.scale_shift_table_a2v_ca_video[4 * v_dim..],
+                        &av_a2v_gate_ada,
+                        0,
+                        v_dim,
+                    ),
+                    v_v2a_sc: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.scale_shift_table_a2v_ca_video,
+                        &av_v_ss_ada,
+                        2,
+                        v_dim,
+                    ),
+                    v_v2a_sh: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.scale_shift_table_a2v_ca_video,
+                        &av_v_ss_ada,
+                        3,
+                        v_dim,
+                    ),
+                    a_v2a_sc: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.scale_shift_table_a2v_ca_audio,
+                        &av_a_ss_ada,
+                        2,
+                        a_dim,
+                    ),
+                    a_v2a_sh: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.scale_shift_table_a2v_ca_audio,
+                        &av_a_ss_ada,
+                        3,
+                        a_dim,
+                    ),
+                    v2a_gate: pack_mod_vec(
+                        &mut host_pack,
+                        &blk.scale_shift_table_a2v_ca_audio[4 * a_dim..],
+                        &av_v2a_gate_ada,
+                        0,
+                        a_dim,
+                    ),
+                })
+            } else {
+                None
+            };
+            blk_offsets.push(BlockModOffsets {
+                v_shift_msa,
+                v_scale_msa,
+                v_gate_msa,
+                v_shift_mlp,
+                v_scale_mlp,
+                v_gate_mlp,
+                v_q_shift,
+                v_q_scale,
+                v_ca_gate,
+                v_k_shift,
+                v_k_scale,
+                audio,
+            });
+        }
+        let v_cat = [v_t_emb.as_slice(), v_t_emb.as_slice()].concat();
+        let v_out_shift_off = pack_mod_vec(
+            &mut host_pack,
+            &self.out_scale_shift_table,
+            &v_cat,
+            0,
+            v_dim,
+        );
+        let v_out_scale_off = pack_mod_vec(
+            &mut host_pack,
+            &self.out_scale_shift_table,
+            &v_cat,
+            1,
+            v_dim,
+        );
+        let (a_out_shift_off, a_out_scale_off) = if run_audio {
+            let a_cat = [a_t_emb.as_slice(), a_t_emb.as_slice()].concat();
+            (
+                pack_mod_vec(
+                    &mut host_pack,
+                    &self.audio_out_scale_shift_table,
+                    &a_cat,
+                    0,
+                    a_dim,
+                ),
+                pack_mod_vec(
+                    &mut host_pack,
+                    &self.audio_out_scale_shift_table,
+                    &a_cat,
+                    1,
+                    a_dim,
+                ),
+            )
         } else {
-            (None, None)
+            (0, 0)
         };
+        ws.mod_pack.write_slice(0, &host_pack)?;
 
+        // 2. Patchify input latents to hidden states on GPU (committed asynchronously in FIFO order).
+        let vx_in_bf16: Vec<bf16> = video_latents.iter().map(|&v| bf16::from_f32(v)).collect();
+        ws.vx_in.write_slice(0, &vx_in_bf16)?;
+        if let (Some(a_lat), Some(ax_in)) = (audio_latents.filter(|_| run_audio), ws.ax_in.as_mut())
         {
-            let tmp_arena = ScratchArena::new(&self.ctx, 1024 * 1024)?;
+            let ax_in_bf16: Vec<bf16> = a_lat.iter().map(|&v| bf16::from_f32(v)).collect();
+            ax_in.write_slice(0, &ax_in_bf16)?;
+        }
+
+        ws.patch_arena.reset();
+        let patch_inflight = {
             let b = self.ctx.begin_batch()?;
             self.ops.linear(
                 &b,
-                &tmp_arena,
-                vx_in_buf.as_slice(),
+                &ws.patch_arena,
+                ws.vx_in.as_slice(),
                 &self.patchify_proj,
-                vx.as_slice(),
+                ws.vx.as_slice(),
                 v_tokens,
             )?;
             if let Some(kf_emb) = &self.keyframes_abs_pos_embedding {
@@ -675,54 +1140,49 @@ impl LtxDitModel {
                 self.ops.barrier(&b);
                 self.ops.add_broadcast_row(
                     &b,
-                    vx.as_slice(),
+                    ws.vx.as_slice(),
                     kf_emb.as_slice(),
                     first_frame_tokens,
                     v_dim,
                 )?;
             }
-            b.commit_and_wait()?;
-        }
+            if let (Some(ax_in), Some(ax_buf)) =
+                (ws.ax_in.as_ref().filter(|_| run_audio), ws.ax.as_ref())
+            {
+                self.ops.linear(
+                    &b,
+                    &ws.patch_arena,
+                    ax_in.as_slice(),
+                    &self.audio_patchify_proj,
+                    ax_buf.as_slice(),
+                    a_tokens,
+                )?;
+            }
+            b.commit_async()
+        };
 
-        // Allocate reusable ScratchArena sized for one full dual-stream transformer block.
-        let v_ff = self
-            .blocks
-            .first()
-            .map_or(v_dim * 4, |b| b.ff_in.out_features());
-        let a_ff = self
-            .blocks
-            .first()
-            .map_or(a_dim * 4, |b| b.audio_ff_in.out_features());
-        let max_ctx_elems = text_len * v_dim * 2;
-        // One dual-stream block executes 6 attention modules (Video SA/CA, Audio SA/CA, A2V, V2A)
-        // plus 2 FFNs with ConvRot rotation buffers inside a single CommandBatch before arena.reset().
-        let arena_bytes = (v_tokens * (v_dim * 28 + v_ff * 4)
-            + a_tokens * (a_dim * 28 + a_ff * 4)
-            + max_ctx_elems * 10)
-            * 2
-            + 32 * 1024 * 1024;
-        let arena = ScratchArena::new(&self.ctx, arena_bytes)?;
+        let v_bytes = v_dim * 2;
+        let a_bytes = a_dim * 2;
 
-        // 4. Execute 48 dual-stream blocks (one command buffer per block -> GPU watchdog safe).
-        for blk in &self.blocks {
+        // 3. Execute 48 dual-stream blocks with dual ping-pong ScratchArenas & async pipelining.
+        let mut inflight: [Option<InflightBatch>; 2] = [None, None];
+        for (blk_idx, (blk, mo)) in self.blocks.iter().zip(blk_offsets.iter()).enumerate() {
+            let slot = blk_idx & 1;
+            if let Some(prev) = inflight[slot].take() {
+                prev.wait()?;
+            }
+            let arena = &ws.arenas[slot];
             arena.reset();
             let batch = self.ctx.begin_batch()?;
 
             // --- Video Self-Attention ---
-            let v_shift_msa =
-                upload_mod_vec(&self.ctx, &blk.scale_shift_table, &v_ada_proj, 0, v_dim)?;
-            let v_scale_msa =
-                upload_mod_vec(&self.ctx, &blk.scale_shift_table, &v_ada_proj, 1, v_dim)?;
-            let v_gate_msa =
-                upload_mod_vec(&self.ctx, &blk.scale_shift_table, &v_ada_proj, 2, v_dim)?;
-
             let norm_vx = arena.alloc_elems::<bf16>(v_tokens * v_dim)?;
             let v_tmp = arena.alloc_elems::<bf16>(v_tokens * v_dim)?;
             self.ops.rmsnorm_adaln(
                 &batch,
-                vx.as_slice(),
-                v_scale_msa.as_slice(),
-                v_shift_msa.as_slice(),
+                ws.vx.as_slice(),
+                ws.mod_pack.subslice(mo.v_scale_msa, v_bytes)?,
+                ws.mod_pack.subslice(mo.v_shift_msa, v_bytes)?,
                 norm_vx,
                 v_tokens,
                 v_dim,
@@ -734,13 +1194,13 @@ impl LtxDitModel {
             blk.attn1.forward(
                 &batch,
                 &self.ops,
-                &arena,
+                arena,
                 norm_vx,
                 norm_vx,
                 v_tokens,
                 v_tokens,
-                Some((&v_cos, &v_sin)),
-                Some((&v_cos, &v_sin)),
+                Some((&ws.v_cos, &ws.v_sin)),
+                Some((&ws.v_cos, &ws.v_sin)),
                 v_tmp,
                 eps,
                 true,
@@ -748,10 +1208,10 @@ impl LtxDitModel {
             self.ops.barrier(&batch);
             self.ops.residual_gate_add(
                 &batch,
-                vx.as_slice(),
+                ws.vx.as_slice(),
                 v_tmp,
-                v_gate_msa.as_slice(),
-                vx.as_slice(),
+                ws.mod_pack.subslice(mo.v_gate_msa, v_bytes)?,
+                ws.vx.as_slice(),
                 v_tokens,
                 v_dim,
                 false,
@@ -759,32 +1219,11 @@ impl LtxDitModel {
             self.ops.barrier(&batch);
 
             // --- Video Text Cross-Attention (with Cross-Attn AdaLN) ---
-            let v_q_shift =
-                upload_mod_vec(&self.ctx, &blk.scale_shift_table, &v_ada_proj, 6, v_dim)?;
-            let v_q_scale =
-                upload_mod_vec(&self.ctx, &blk.scale_shift_table, &v_ada_proj, 7, v_dim)?;
-            let v_ca_gate =
-                upload_mod_vec(&self.ctx, &blk.scale_shift_table, &v_ada_proj, 8, v_dim)?;
-            let v_k_shift = upload_mod_vec(
-                &self.ctx,
-                &blk.prompt_scale_shift_table,
-                &v_prompt_ada,
-                0,
-                v_dim,
-            )?;
-            let v_k_scale = upload_mod_vec(
-                &self.ctx,
-                &blk.prompt_scale_shift_table,
-                &v_prompt_ada,
-                1,
-                v_dim,
-            )?;
-
             self.ops.rmsnorm_adaln(
                 &batch,
-                vx.as_slice(),
-                v_q_scale.as_slice(),
-                v_q_shift.as_slice(),
+                ws.vx.as_slice(),
+                ws.mod_pack.subslice(mo.v_q_scale, v_bytes)?,
+                ws.mod_pack.subslice(mo.v_q_shift, v_bytes)?,
                 norm_vx,
                 v_tokens,
                 v_dim,
@@ -795,8 +1234,8 @@ impl LtxDitModel {
             self.ops.affine_mod(
                 &batch,
                 video_ctx.as_slice(),
-                v_k_scale.as_slice(),
-                v_k_shift.as_slice(),
+                ws.mod_pack.subslice(mo.v_k_scale, v_bytes)?,
+                ws.mod_pack.subslice(mo.v_k_shift, v_bytes)?,
                 v_ctx_mod,
                 text_len,
                 v_dim,
@@ -804,16 +1243,16 @@ impl LtxDitModel {
             self.ops.barrier(&batch);
 
             blk.attn2.forward(
-                &batch, &self.ops, &arena, norm_vx, v_ctx_mod, v_tokens, text_len, None, None,
+                &batch, &self.ops, arena, norm_vx, v_ctx_mod, v_tokens, text_len, None, None,
                 v_tmp, eps, false,
             )?;
             self.ops.barrier(&batch);
             self.ops.residual_gate_add(
                 &batch,
-                vx.as_slice(),
+                ws.vx.as_slice(),
                 v_tmp,
-                v_ca_gate.as_slice(),
-                vx.as_slice(),
+                ws.mod_pack.subslice(mo.v_ca_gate, v_bytes)?,
+                ws.vx.as_slice(),
                 v_tokens,
                 v_dim,
                 false,
@@ -822,6 +1261,7 @@ impl LtxDitModel {
 
             // --- Audio Self-Attention + Text Cross-Attention + Bidirectional A2V/V2A ---
             if let (
+                Some(amo),
                 Some(ax_buf),
                 Some(ax_snap),
                 Some(a_ctx_buf),
@@ -830,43 +1270,22 @@ impl LtxDitModel {
                 Some(vcac),
                 Some(vcas),
             ) = (
-                ax.as_ref(),
-                ax_pre_av.as_ref(),
+                mo.audio.as_ref(),
+                ws.ax.as_ref(),
+                ws.ax_pre_av.as_ref(),
                 audio_ctx,
-                a_cos.as_ref(),
-                a_sin.as_ref(),
-                v_ca_cos.as_ref(),
-                v_ca_sin.as_ref(),
+                ws.a_cos.as_ref(),
+                ws.a_sin.as_ref(),
+                ws.v_ca_cos.as_ref(),
+                ws.v_ca_sin.as_ref(),
             ) {
-                let a_shift_msa = upload_mod_vec(
-                    &self.ctx,
-                    &blk.audio_scale_shift_table,
-                    &a_ada_proj,
-                    0,
-                    a_dim,
-                )?;
-                let a_scale_msa = upload_mod_vec(
-                    &self.ctx,
-                    &blk.audio_scale_shift_table,
-                    &a_ada_proj,
-                    1,
-                    a_dim,
-                )?;
-                let a_gate_msa = upload_mod_vec(
-                    &self.ctx,
-                    &blk.audio_scale_shift_table,
-                    &a_ada_proj,
-                    2,
-                    a_dim,
-                )?;
-
                 let norm_ax = arena.alloc_elems::<bf16>(a_tokens * a_dim)?;
                 let a_tmp = arena.alloc_elems::<bf16>(a_tokens * a_dim)?;
                 self.ops.rmsnorm_adaln(
                     &batch,
                     ax_buf.as_slice(),
-                    a_scale_msa.as_slice(),
-                    a_shift_msa.as_slice(),
+                    ws.mod_pack.subslice(amo.a_scale_msa, a_bytes)?,
+                    ws.mod_pack.subslice(amo.a_shift_msa, a_bytes)?,
                     norm_ax,
                     a_tokens,
                     a_dim,
@@ -877,7 +1296,7 @@ impl LtxDitModel {
                 blk.audio_attn1.forward(
                     &batch,
                     &self.ops,
-                    &arena,
+                    arena,
                     norm_ax,
                     norm_ax,
                     a_tokens,
@@ -893,7 +1312,7 @@ impl LtxDitModel {
                     &batch,
                     ax_buf.as_slice(),
                     a_tmp,
-                    a_gate_msa.as_slice(),
+                    ws.mod_pack.subslice(amo.a_gate_msa, a_bytes)?,
                     ax_buf.as_slice(),
                     a_tokens,
                     a_dim,
@@ -902,47 +1321,11 @@ impl LtxDitModel {
                 self.ops.barrier(&batch);
 
                 // Audio text cross-attention
-                let a_q_shift = upload_mod_vec(
-                    &self.ctx,
-                    &blk.audio_scale_shift_table,
-                    &a_ada_proj,
-                    6,
-                    a_dim,
-                )?;
-                let a_q_scale = upload_mod_vec(
-                    &self.ctx,
-                    &blk.audio_scale_shift_table,
-                    &a_ada_proj,
-                    7,
-                    a_dim,
-                )?;
-                let a_ca_gate = upload_mod_vec(
-                    &self.ctx,
-                    &blk.audio_scale_shift_table,
-                    &a_ada_proj,
-                    8,
-                    a_dim,
-                )?;
-                let a_k_shift = upload_mod_vec(
-                    &self.ctx,
-                    &blk.audio_prompt_scale_shift_table,
-                    &a_prompt_ada,
-                    0,
-                    a_dim,
-                )?;
-                let a_k_scale = upload_mod_vec(
-                    &self.ctx,
-                    &blk.audio_prompt_scale_shift_table,
-                    &a_prompt_ada,
-                    1,
-                    a_dim,
-                )?;
-
                 self.ops.rmsnorm_adaln(
                     &batch,
                     ax_buf.as_slice(),
-                    a_q_scale.as_slice(),
-                    a_q_shift.as_slice(),
+                    ws.mod_pack.subslice(amo.a_q_scale, a_bytes)?,
+                    ws.mod_pack.subslice(amo.a_q_shift, a_bytes)?,
                     norm_ax,
                     a_tokens,
                     a_dim,
@@ -953,15 +1336,15 @@ impl LtxDitModel {
                 self.ops.affine_mod(
                     &batch,
                     a_ctx_buf.as_slice(),
-                    a_k_scale.as_slice(),
-                    a_k_shift.as_slice(),
+                    ws.mod_pack.subslice(amo.a_k_scale, a_bytes)?,
+                    ws.mod_pack.subslice(amo.a_k_shift, a_bytes)?,
                     a_ctx_mod,
                     text_len,
                     a_dim,
                 )?;
                 self.ops.barrier(&batch);
                 blk.audio_attn2.forward(
-                    &batch, &self.ops, &arena, norm_ax, a_ctx_mod, a_tokens, text_len, None, None,
+                    &batch, &self.ops, arena, norm_ax, a_ctx_mod, a_tokens, text_len, None, None,
                     a_tmp, eps, false,
                 )?;
                 self.ops.barrier(&batch);
@@ -969,7 +1352,7 @@ impl LtxDitModel {
                     &batch,
                     ax_buf.as_slice(),
                     a_tmp,
-                    a_ca_gate.as_slice(),
+                    ws.mod_pack.subslice(amo.a_ca_gate, a_bytes)?,
                     ax_buf.as_slice(),
                     a_tokens,
                     a_dim,
@@ -980,8 +1363,8 @@ impl LtxDitModel {
                 // Snapshot vx & ax before bidirectional A2V / V2A cross-attention!
                 self.ops.scale(
                     &batch,
-                    vx.as_slice(),
-                    vx_pre_av.as_slice(),
+                    ws.vx.as_slice(),
+                    ws.vx_pre_av.as_slice(),
                     v_tokens * v_dim,
                     1.0,
                 )?;
@@ -994,48 +1377,12 @@ impl LtxDitModel {
                 )?;
                 self.ops.barrier(&batch);
 
-                // A2V Cross-Attention (Q = Video, KV = Audio; table order = [scale, shift, gate])
-                let v_a2v_sc = upload_mod_vec(
-                    &self.ctx,
-                    &blk.scale_shift_table_a2v_ca_video,
-                    &av_v_ss_ada,
-                    0,
-                    v_dim,
-                )?;
-                let v_a2v_sh = upload_mod_vec(
-                    &self.ctx,
-                    &blk.scale_shift_table_a2v_ca_video,
-                    &av_v_ss_ada,
-                    1,
-                    v_dim,
-                )?;
-                let a_a2v_sc = upload_mod_vec(
-                    &self.ctx,
-                    &blk.scale_shift_table_a2v_ca_audio,
-                    &av_a_ss_ada,
-                    0,
-                    a_dim,
-                )?;
-                let a_a2v_sh = upload_mod_vec(
-                    &self.ctx,
-                    &blk.scale_shift_table_a2v_ca_audio,
-                    &av_a_ss_ada,
-                    1,
-                    a_dim,
-                )?;
-                let a2v_gate = upload_mod_vec(
-                    &self.ctx,
-                    &blk.scale_shift_table_a2v_ca_video[4 * v_dim..],
-                    &av_a2v_gate_ada,
-                    0,
-                    v_dim,
-                )?;
-
+                // A2V Cross-Attention (Q = Video, KV = Audio)
                 self.ops.rmsnorm_adaln(
                     &batch,
-                    vx_pre_av.as_slice(),
-                    v_a2v_sc.as_slice(),
-                    v_a2v_sh.as_slice(),
+                    ws.vx_pre_av.as_slice(),
+                    ws.mod_pack.subslice(amo.v_a2v_sc, v_bytes)?,
+                    ws.mod_pack.subslice(amo.v_a2v_sh, v_bytes)?,
                     norm_vx,
                     v_tokens,
                     v_dim,
@@ -1045,8 +1392,8 @@ impl LtxDitModel {
                 self.ops.rmsnorm_adaln(
                     &batch,
                     ax_snap.as_slice(),
-                    a_a2v_sc.as_slice(),
-                    a_a2v_sh.as_slice(),
+                    ws.mod_pack.subslice(amo.a_a2v_sc, a_bytes)?,
+                    ws.mod_pack.subslice(amo.a_a2v_sh, a_bytes)?,
                     norm_ax,
                     a_tokens,
                     a_dim,
@@ -1058,7 +1405,7 @@ impl LtxDitModel {
                 blk.audio_to_video_attn.forward(
                     &batch,
                     &self.ops,
-                    &arena,
+                    arena,
                     norm_vx,
                     norm_ax,
                     v_tokens,
@@ -1072,57 +1419,21 @@ impl LtxDitModel {
                 self.ops.barrier(&batch);
                 self.ops.residual_gate_add(
                     &batch,
-                    vx.as_slice(),
+                    ws.vx.as_slice(),
                     v_tmp,
-                    a2v_gate.as_slice(),
-                    vx.as_slice(),
+                    ws.mod_pack.subslice(amo.a2v_gate, v_bytes)?,
+                    ws.vx.as_slice(),
                     v_tokens,
                     v_dim,
                     false,
                 )?;
 
                 // V2A Cross-Attention (Q = Audio, KV = Video)
-                let v_v2a_sc = upload_mod_vec(
-                    &self.ctx,
-                    &blk.scale_shift_table_a2v_ca_video,
-                    &av_v_ss_ada,
-                    2,
-                    v_dim,
-                )?;
-                let v_v2a_sh = upload_mod_vec(
-                    &self.ctx,
-                    &blk.scale_shift_table_a2v_ca_video,
-                    &av_v_ss_ada,
-                    3,
-                    v_dim,
-                )?;
-                let a_v2a_sc = upload_mod_vec(
-                    &self.ctx,
-                    &blk.scale_shift_table_a2v_ca_audio,
-                    &av_a_ss_ada,
-                    2,
-                    a_dim,
-                )?;
-                let a_v2a_sh = upload_mod_vec(
-                    &self.ctx,
-                    &blk.scale_shift_table_a2v_ca_audio,
-                    &av_a_ss_ada,
-                    3,
-                    a_dim,
-                )?;
-                let v2a_gate = upload_mod_vec(
-                    &self.ctx,
-                    &blk.scale_shift_table_a2v_ca_audio[4 * a_dim..],
-                    &av_v2a_gate_ada,
-                    0,
-                    a_dim,
-                )?;
-
                 self.ops.rmsnorm_adaln(
                     &batch,
                     ax_snap.as_slice(),
-                    a_v2a_sc.as_slice(),
-                    a_v2a_sh.as_slice(),
+                    ws.mod_pack.subslice(amo.a_v2a_sc, a_bytes)?,
+                    ws.mod_pack.subslice(amo.a_v2a_sh, a_bytes)?,
                     norm_ax,
                     a_tokens,
                     a_dim,
@@ -1131,9 +1442,9 @@ impl LtxDitModel {
                 )?;
                 self.ops.rmsnorm_adaln(
                     &batch,
-                    vx_pre_av.as_slice(),
-                    v_v2a_sc.as_slice(),
-                    v_v2a_sh.as_slice(),
+                    ws.vx_pre_av.as_slice(),
+                    ws.mod_pack.subslice(amo.v_v2a_sc, v_bytes)?,
+                    ws.mod_pack.subslice(amo.v_v2a_sh, v_bytes)?,
                     norm_vx,
                     v_tokens,
                     v_dim,
@@ -1145,7 +1456,7 @@ impl LtxDitModel {
                 blk.video_to_audio_attn.forward(
                     &batch,
                     &self.ops,
-                    &arena,
+                    arena,
                     norm_ax,
                     norm_vx,
                     a_tokens,
@@ -1161,7 +1472,7 @@ impl LtxDitModel {
                     &batch,
                     ax_buf.as_slice(),
                     a_tmp,
-                    v2a_gate.as_slice(),
+                    ws.mod_pack.subslice(amo.v2a_gate, a_bytes)?,
                     ax_buf.as_slice(),
                     a_tokens,
                     a_dim,
@@ -1170,32 +1481,11 @@ impl LtxDitModel {
                 self.ops.barrier(&batch);
 
                 // Audio FFN
-                let a_shift_mlp = upload_mod_vec(
-                    &self.ctx,
-                    &blk.audio_scale_shift_table,
-                    &a_ada_proj,
-                    3,
-                    a_dim,
-                )?;
-                let a_scale_mlp = upload_mod_vec(
-                    &self.ctx,
-                    &blk.audio_scale_shift_table,
-                    &a_ada_proj,
-                    4,
-                    a_dim,
-                )?;
-                let a_gate_mlp = upload_mod_vec(
-                    &self.ctx,
-                    &blk.audio_scale_shift_table,
-                    &a_ada_proj,
-                    5,
-                    a_dim,
-                )?;
                 self.ops.rmsnorm_adaln(
                     &batch,
                     ax_buf.as_slice(),
-                    a_scale_mlp.as_slice(),
-                    a_shift_mlp.as_slice(),
+                    ws.mod_pack.subslice(amo.a_scale_mlp, a_bytes)?,
+                    ws.mod_pack.subslice(amo.a_shift_mlp, a_bytes)?,
                     norm_ax,
                     a_tokens,
                     a_dim,
@@ -1203,27 +1493,35 @@ impl LtxDitModel {
                     false,
                 )?;
                 self.ops.barrier(&batch);
+                let a_ff = blk.audio_ff_in.out_features();
                 let a_ff_mid = arena.alloc_elems::<bf16>(a_tokens * a_ff)?;
-                self.ops.linear(
-                    &batch,
-                    &arena,
-                    norm_ax,
-                    &blk.audio_ff_in,
-                    a_ff_mid,
-                    a_tokens,
-                )?;
-                self.ops.barrier(&batch);
                 self.ops
-                    .gelu_approx(&batch, a_ff_mid, a_ff_mid, a_tokens * a_ff)?;
+                    .linear(&batch, arena, norm_ax, &blk.audio_ff_in, a_ff_mid, a_tokens)?;
                 self.ops.barrier(&batch);
-                self.ops
-                    .linear(&batch, &arena, a_ff_mid, &blk.audio_ff_out, a_tmp, a_tokens)?;
+                if let Some(g) = blk.audio_ff_out.convrot_group_size() {
+                    self.ops
+                        .gelu_fwht_block(&batch, a_ff_mid, a_ff_mid, a_tokens, a_ff, g)?;
+                    self.ops.barrier(&batch);
+                    self.ops.linear_pre_rotated(
+                        &batch,
+                        a_ff_mid,
+                        &blk.audio_ff_out,
+                        a_tmp,
+                        a_tokens,
+                    )?;
+                } else {
+                    self.ops
+                        .gelu_approx(&batch, a_ff_mid, a_ff_mid, a_tokens * a_ff)?;
+                    self.ops.barrier(&batch);
+                    self.ops
+                        .linear(&batch, arena, a_ff_mid, &blk.audio_ff_out, a_tmp, a_tokens)?;
+                }
                 self.ops.barrier(&batch);
                 self.ops.residual_gate_add(
                     &batch,
                     ax_buf.as_slice(),
                     a_tmp,
-                    a_gate_mlp.as_slice(),
+                    ws.mod_pack.subslice(amo.a_gate_mlp, a_bytes)?,
                     ax_buf.as_slice(),
                     a_tokens,
                     a_dim,
@@ -1233,17 +1531,11 @@ impl LtxDitModel {
             }
 
             // --- Video FFN ---
-            let v_shift_mlp =
-                upload_mod_vec(&self.ctx, &blk.scale_shift_table, &v_ada_proj, 3, v_dim)?;
-            let v_scale_mlp =
-                upload_mod_vec(&self.ctx, &blk.scale_shift_table, &v_ada_proj, 4, v_dim)?;
-            let v_gate_mlp =
-                upload_mod_vec(&self.ctx, &blk.scale_shift_table, &v_ada_proj, 5, v_dim)?;
             self.ops.rmsnorm_adaln(
                 &batch,
-                vx.as_slice(),
-                v_scale_mlp.as_slice(),
-                v_shift_mlp.as_slice(),
+                ws.vx.as_slice(),
+                ws.mod_pack.subslice(mo.v_scale_mlp, v_bytes)?,
+                ws.mod_pack.subslice(mo.v_shift_mlp, v_bytes)?,
                 norm_vx,
                 v_tokens,
                 v_dim,
@@ -1251,66 +1543,58 @@ impl LtxDitModel {
                 false,
             )?;
             self.ops.barrier(&batch);
+            let v_ff = blk.ff_in.out_features();
             let v_ff_mid = arena.alloc_elems::<bf16>(v_tokens * v_ff)?;
             self.ops
-                .linear(&batch, &arena, norm_vx, &blk.ff_in, v_ff_mid, v_tokens)?;
+                .linear(&batch, arena, norm_vx, &blk.ff_in, v_ff_mid, v_tokens)?;
             self.ops.barrier(&batch);
-            self.ops
-                .gelu_approx(&batch, v_ff_mid, v_ff_mid, v_tokens * v_ff)?;
-            self.ops.barrier(&batch);
-            self.ops
-                .linear(&batch, &arena, v_ff_mid, &blk.ff_out, v_tmp, v_tokens)?;
+            if let Some(g) = blk.ff_out.convrot_group_size() {
+                self.ops
+                    .gelu_fwht_block(&batch, v_ff_mid, v_ff_mid, v_tokens, v_ff, g)?;
+                self.ops.barrier(&batch);
+                self.ops
+                    .linear_pre_rotated(&batch, v_ff_mid, &blk.ff_out, v_tmp, v_tokens)?;
+            } else {
+                self.ops
+                    .gelu_approx(&batch, v_ff_mid, v_ff_mid, v_tokens * v_ff)?;
+                self.ops.barrier(&batch);
+                self.ops
+                    .linear(&batch, arena, v_ff_mid, &blk.ff_out, v_tmp, v_tokens)?;
+            }
             self.ops.barrier(&batch);
             self.ops.residual_gate_add(
                 &batch,
-                vx.as_slice(),
+                ws.vx.as_slice(),
                 v_tmp,
-                v_gate_mlp.as_slice(),
-                vx.as_slice(),
+                ws.mod_pack.subslice(mo.v_gate_mlp, v_bytes)?,
+                ws.vx.as_slice(),
                 v_tokens,
                 v_dim,
                 false,
             )?;
 
-            batch.commit_and_wait()?;
+            inflight[slot] = Some(batch.commit_async());
         }
 
-        // 5. Final Output Norm + AdaLN + `proj_out` -> FP32 velocity.
-        let v_out_shift = upload_mod_vec(
-            &self.ctx,
-            &self.out_scale_shift_table,
-            &[v_t_emb.as_slice(), v_t_emb.as_slice()].concat(),
-            0,
-            v_dim,
-        )?;
-        let v_out_scale = upload_mod_vec(
-            &self.ctx,
-            &self.out_scale_shift_table,
-            &[v_t_emb.as_slice(), v_t_emb.as_slice()].concat(),
-            1,
-            v_dim,
-        )?;
-        let v_vel_bf16 = self
-            .ctx
-            .alloc_buffer(v_tokens * self.config.out_channels * 2)?;
-        let a_vel_bf16 = if run_audio {
-            Some(
-                self.ctx
-                    .alloc_buffer(a_tokens * self.config.audio_out_channels * 2)?,
-            )
-        } else {
-            None
-        };
+        // Wait for patchify and the final two pipelined blocks before final output projection.
+        patch_inflight.wait()?;
+        for slot in &mut inflight {
+            if let Some(prev) = slot.take() {
+                prev.wait()?;
+            }
+        }
 
+        // 4. Final Output Norm (LayerNorm) + AdaLN + `proj_out` -> FP32 velocity.
         {
+            let arena = &ws.arenas[0];
             arena.reset();
             let b = self.ctx.begin_batch()?;
             let norm_v = arena.alloc_elems::<bf16>(v_tokens * v_dim)?;
             self.ops.layernorm_adaln(
                 &b,
-                vx.as_slice(),
-                v_out_scale.as_slice(),
-                v_out_shift.as_slice(),
+                ws.vx.as_slice(),
+                ws.mod_pack.subslice(v_out_scale_off, v_bytes)?,
+                ws.mod_pack.subslice(v_out_shift_off, v_bytes)?,
                 norm_v,
                 v_tokens,
                 v_dim,
@@ -1319,35 +1603,22 @@ impl LtxDitModel {
             self.ops.barrier(&b);
             self.ops.linear(
                 &b,
-                &arena,
+                arena,
                 norm_v,
                 &self.proj_out,
-                v_vel_bf16.as_slice(),
+                ws.v_vel_bf16.as_slice(),
                 v_tokens,
             )?;
 
-            if let (Some(ax_buf), Some(a_vel_buf)) = (ax.as_ref(), a_vel_bf16.as_ref()) {
-                let a_cat = [a_t_emb.as_slice(), a_t_emb.as_slice()].concat();
-                let a_out_shift = upload_mod_vec(
-                    &self.ctx,
-                    &self.audio_out_scale_shift_table,
-                    &a_cat,
-                    0,
-                    a_dim,
-                )?;
-                let a_out_scale = upload_mod_vec(
-                    &self.ctx,
-                    &self.audio_out_scale_shift_table,
-                    &a_cat,
-                    1,
-                    a_dim,
-                )?;
+            if run_audio
+                && let (Some(ax_buf), Some(a_vel_buf)) = (ws.ax.as_ref(), ws.a_vel_bf16.as_ref())
+            {
                 let norm_a = arena.alloc_elems::<bf16>(a_tokens * a_dim)?;
                 self.ops.layernorm_adaln(
                     &b,
                     ax_buf.as_slice(),
-                    a_out_scale.as_slice(),
-                    a_out_shift.as_slice(),
+                    ws.mod_pack.subslice(a_out_scale_off, a_bytes)?,
+                    ws.mod_pack.subslice(a_out_shift_off, a_bytes)?,
                     norm_a,
                     a_tokens,
                     a_dim,
@@ -1356,7 +1627,7 @@ impl LtxDitModel {
                 self.ops.barrier(&b);
                 self.ops.linear(
                     &b,
-                    &arena,
+                    arena,
                     norm_a,
                     &self.audio_proj_out,
                     a_vel_buf.as_slice(),
@@ -1366,19 +1637,24 @@ impl LtxDitModel {
             b.commit_and_wait()?;
         }
 
-        let video_velocity: Vec<f32> = v_vel_bf16
+        let video_velocity: Vec<f32> = ws
+            .v_vel_bf16
             .read_vec::<bf16>(0, v_tokens * self.config.out_channels)?
             .into_iter()
             .map(bf16::to_f32)
             .collect();
-        let audio_velocity = match a_vel_bf16 {
-            Some(buf) => Some(
-                buf.read_vec::<bf16>(0, a_tokens * self.config.audio_out_channels)?
-                    .into_iter()
-                    .map(bf16::to_f32)
-                    .collect(),
-            ),
-            None => None,
+        let audio_velocity = if run_audio {
+            match ws.a_vel_bf16.as_ref() {
+                Some(buf) => Some(
+                    buf.read_vec::<bf16>(0, a_tokens * self.config.audio_out_channels)?
+                        .into_iter()
+                        .map(bf16::to_f32)
+                        .collect(),
+                ),
+                None => None,
+            }
+        } else {
+            None
         };
 
         Ok(DitOutput {

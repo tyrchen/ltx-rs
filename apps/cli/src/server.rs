@@ -7,7 +7,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Result;
@@ -23,7 +23,9 @@ use axum::{
 };
 use ltfx_core::GenerationConfig;
 use ltfx_metal_runtime::MetalContext;
-use ltfx_pipeline::{GenerationMetadata, LtxPipeline, ModelRegistry, ProgressEvent};
+use ltfx_pipeline::{
+    CacheStatus, GenerationMetadata, LtxPipeline, ModelRegistry, ProgressEvent, ResidencyPolicy,
+};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, broadcast};
@@ -50,8 +52,10 @@ struct JobEntry {
 struct AppState {
     ctx: Arc<MetalContext>,
     registry: ModelRegistry,
+    pipeline: Arc<LtxPipeline>,
     outputs_dir: PathBuf,
     gpu_lock: Arc<Mutex<()>>,
+    last_used: Mutex<Instant>,
     jobs: RwLock<HashMap<String, Arc<JobEntry>>>,
     download_active: Mutex<bool>,
 }
@@ -64,6 +68,7 @@ struct InfoResponse {
     aot_metallib_kb: usize,
     max_working_set_mib: u64,
     current_allocated_mib: u64,
+    cache: CacheStatus,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +88,10 @@ struct GenerateRequest {
     two_stage: bool,
     #[serde(default = "default_true")]
     enable_audio: bool,
+    #[serde(default = "default_text_ctx_len")]
+    text_context_len: usize,
+    #[serde(default)]
+    fast_stage2: bool,
 }
 
 const fn default_h() -> usize {
@@ -103,27 +112,47 @@ const fn default_seed() -> u64 {
 const fn default_true() -> bool {
     true
 }
+const fn default_text_ctx_len() -> usize {
+    1024
+}
 
 /// Builds the Axum router serving the embedded Studio UI and all `/api/*` endpoints.
+#[cfg(test)]
 pub fn build_router(
     ctx: Arc<MetalContext>,
     registry: ModelRegistry,
     outputs_dir: PathBuf,
 ) -> Router {
+    let (router, _) = build_router_with_state(ctx, registry, outputs_dir);
+    router
+}
+
+fn build_router_with_state(
+    ctx: Arc<MetalContext>,
+    registry: ModelRegistry,
+    outputs_dir: PathBuf,
+) -> (Router, Arc<AppState>) {
     let _ = fs::create_dir_all(&outputs_dir);
+    let pipeline = Arc::new(
+        LtxPipeline::with_residency_policy(ctx.clone(), registry.clone(), ResidencyPolicy::Auto)
+            .unwrap_or_else(|e| panic!("failed to initialize Metal pipeline: {e}")),
+    );
     let state = Arc::new(AppState {
         ctx,
         registry,
+        pipeline,
         outputs_dir: outputs_dir.clone(),
         gpu_lock: Arc::new(Mutex::new(())),
+        last_used: Mutex::new(Instant::now()),
         jobs: RwLock::new(HashMap::new()),
         download_active: Mutex::new(false),
     });
 
-    Router::new()
+    let router = Router::new()
         .route("/", get(serve_index))
         .route("/assets/{*path}", get(serve_asset))
         .route("/api/info", get(api_info))
+        .route("/api/cache/evict", post(api_cache_evict))
         .route("/api/models", get(api_models))
         .route("/api/models/download", post(api_models_download))
         .route("/api/generate", post(api_generate))
@@ -132,10 +161,12 @@ pub fn build_router(
         .route("/api/outputs/{filename}", delete(api_delete_output))
         .nest_service("/media", ServeDir::new(outputs_dir))
         .layer(CorsLayer::permissive())
-        .with_state(state)
+        .with_state(state.clone());
+    (router, state)
 }
 
-/// Starts the embedded Studio HTTP/SSE server bound to `addr`.
+/// Starts the embedded Studio HTTP/SSE server bound to `addr` with adaptive GPU weight caching
+/// and 15-minute idle cache eviction (`clade:DES-421` P0.4).
 ///
 /// # Errors
 /// Returns an error if binding or serving fails.
@@ -145,7 +176,24 @@ pub async fn run_server(
     outputs_dir: PathBuf,
     addr: SocketAddr,
 ) -> Result<()> {
-    let app = build_router(ctx, registry, outputs_dir);
+    let (app, state) = build_router_with_state(ctx, registry, outputs_dir);
+
+    // Background idle-eviction watchdog (15 min idle -> free resident GPU weights).
+    let evict_state = state.clone();
+    tokio::spawn(async move {
+        let idle_limit = Duration::from_secs(15 * 60);
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            if let Ok(_guard) = evict_state.gpu_lock.try_lock() {
+                let elapsed = evict_state.last_used.lock().await.elapsed();
+                if elapsed >= idle_limit {
+                    let _ = evict_state.pipeline.evict_cache();
+                }
+            }
+        }
+    });
+
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
@@ -181,7 +229,26 @@ async fn api_info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
         aot_metallib_kb: state.ctx.aot_metallib_kb(),
         max_working_set_mib: state.ctx.recommended_max_working_set_mib(),
         current_allocated_mib: (state.ctx.current_allocated_bytes() as u64) / (1024 * 1024),
+        cache: state.pipeline.cache_status(),
     })
+}
+
+async fn api_cache_evict(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let Ok(_gpu_guard) = state.gpu_lock.try_lock() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "generation currently in progress"})),
+        );
+    };
+    let freed_mib = state.pipeline.evict_cache();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "evicted": true,
+            "freed_mib": freed_mib,
+            "cache": state.pipeline.cache_status(),
+        })),
+    )
 }
 
 async fn api_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -253,6 +320,8 @@ async fn api_generate(
         frame_rate: req.frame_rate,
         two_stage: req.two_stage,
         enable_audio: req.enable_audio,
+        text_context_len: req.text_context_len,
+        fast_stage2: req.fast_stage2,
     };
 
     let ts = SystemTime::now()
@@ -264,12 +333,11 @@ async fn api_generate(
 
     tokio::spawn(async move {
         let _gpu_guard = st.gpu_lock.lock().await;
-        let ctx = st.ctx.clone();
-        let reg = st.registry.clone();
+        *st.last_used.lock().await = Instant::now();
+        let pipe = st.pipeline.clone();
         let entry_bg = entry.clone();
 
         let join = tokio::task::spawn_blocking(move || {
-            let pipe = LtxPipeline::new(ctx, reg)?;
             pipe.generate(&prompt, &cfg, &out_path, |ev| {
                 let msg = JobMessage::Progress(ev);
                 entry_bg.history.blocking_lock().push(msg.clone());
@@ -277,6 +345,7 @@ async fn api_generate(
             })
         })
         .await;
+        *st.last_used.lock().await = Instant::now();
 
         match join {
             Ok(Ok(meta)) => {

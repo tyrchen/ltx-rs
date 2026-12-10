@@ -3,13 +3,111 @@
 use std::{
     fs::File,
     io::Write as _,
-    path::Path,
-    process::{Command, Stdio},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
 };
 
 use ltfx_vae::{AudioOutput, DecodedVideoFrames};
 
 use crate::PipelineError;
+
+/// Streaming hardware-accelerated MP4 muxer (`clade:DES-421` P2.3) that pipes RGB24 frame
+/// chunks directly into Apple Silicon `h264_videotoolbox` (via `ffmpeg`) while the Video VAE
+/// decodes subsequent temporal windows.
+pub struct StreamingMp4Muxer {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    wav_tmp: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for StreamingMp4Muxer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamingMp4Muxer")
+            .field("active", &self.child.is_some())
+            .field("has_audio", &self.wav_tmp.is_some())
+            .finish()
+    }
+}
+
+impl StreamingMp4Muxer {
+    /// Starts a streaming `ffmpeg` encoder (`h264_videotoolbox`) targeting `output_mp4`.
+    ///
+    /// # Errors
+    /// Returns [`PipelineError::Muxer`] or [`PipelineError::Io`] if WAV creation or `ffmpeg` spawn fails.
+    pub fn start(
+        output_mp4: &Path,
+        width: usize,
+        height: usize,
+        fps: f32,
+        audio: Option<&AudioOutput>,
+    ) -> Result<Self, PipelineError> {
+        let wav_tmp = audio
+            .map(|a| -> Result<_, PipelineError> {
+                let wav_path = output_mp4.with_extension("tmp.wav");
+                write_wav_stereo_16bit(&wav_path, a)?;
+                Ok(wav_path)
+            })
+            .transpose()?;
+
+        let mut child = spawn_ffmpeg(output_mp4, width, height, wav_tmp.as_deref(), fps, true)?;
+        let stdin = child.stdin.take();
+        Ok(Self {
+            child: Some(child),
+            stdin,
+            wav_tmp,
+        })
+    }
+
+    /// Writes a contiguous slice of RGB24 pixel frame bytes to the running `ffmpeg` encoder.
+    ///
+    /// # Errors
+    /// Returns [`PipelineError::Muxer`] if writing to the encoder pipe fails.
+    pub fn write_rgb24(&mut self, rgb24: &[u8]) -> Result<(), PipelineError> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| PipelineError::Muxer("ffmpeg stdin already closed".to_owned()))?;
+        stdin.write_all(rgb24).map_err(|e| {
+            PipelineError::Muxer(format!("failed writing video frames to ffmpeg: {e}"))
+        })
+    }
+
+    /// Closes the frame stream, waits for `ffmpeg` to finalize `+faststart`, and removes any temp WAV.
+    ///
+    /// # Errors
+    /// Returns [`PipelineError::Muxer`] if `ffmpeg` exits with a non-zero status.
+    pub fn finish(mut self) -> Result<(), PipelineError> {
+        drop(self.stdin.take());
+        let child = self
+            .child
+            .take()
+            .ok_or_else(|| PipelineError::Muxer("ffmpeg process already finished".to_owned()))?;
+        let out = child
+            .wait_with_output()
+            .map_err(|e| PipelineError::Muxer(format!("ffmpeg wait failed: {e}")))?;
+        if let Some(wav_path) = self.wav_tmp.take() {
+            let _ = std::fs::remove_file(wav_path);
+        }
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(PipelineError::Muxer(format!("ffmpeg failed: {stderr}")));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StreamingMp4Muxer {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(wav_path) = self.wav_tmp.take() {
+            let _ = std::fs::remove_file(wav_path);
+        }
+    }
+}
 
 /// Writes interleaved stereo FP32 PCM samples as a standard 16-bit PCM WAV file.
 ///
@@ -75,13 +173,14 @@ pub fn mux_mp4(
     res
 }
 
-fn run_ffmpeg(
+fn spawn_ffmpeg(
     output_mp4: &Path,
-    frames: &DecodedVideoFrames,
+    width: usize,
+    height: usize,
     wav_path: Option<&Path>,
     fps: f32,
     use_videotoolbox: bool,
-) -> Result<(), PipelineError> {
+) -> Result<Child, PipelineError> {
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
         "-y",
@@ -92,7 +191,7 @@ fn run_ffmpeg(
         "-pix_fmt",
         "rgb24",
         "-s",
-        &format!("{}x{}", frames.width, frames.height),
+        &format!("{width}x{height}"),
         "-r",
         &format!("{fps:.3}"),
         "-i",
@@ -118,9 +217,25 @@ fn run_ffmpeg(
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| PipelineError::Muxer(format!("failed to spawn ffmpeg: {e}")))?;
+    cmd.spawn()
+        .map_err(|e| PipelineError::Muxer(format!("failed to spawn ffmpeg: {e}")))
+}
+
+fn run_ffmpeg(
+    output_mp4: &Path,
+    frames: &DecodedVideoFrames,
+    wav_path: Option<&Path>,
+    fps: f32,
+    use_videotoolbox: bool,
+) -> Result<(), PipelineError> {
+    let mut child = spawn_ffmpeg(
+        output_mp4,
+        frames.width,
+        frames.height,
+        wav_path,
+        fps,
+        use_videotoolbox,
+    )?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(&frames.rgb24).map_err(|e| {
             PipelineError::Muxer(format!("failed writing video frames to ffmpeg: {e}"))

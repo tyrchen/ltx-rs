@@ -1,14 +1,19 @@
-//! Pure-Metal FP32 `ConvVideoDecoder` matching `ltx-2.5-video-vae-conv-bf16.safetensors`
-//! with spatio-temporal tiling & feathering (`clade:DES-419`).
+//! Pure-Metal Channels-Last (`[T, H, W, C]`) BF16 + Metal 4 NAX `ConvVideoDecoder`
+//! matching `ltx-2.5-video-vae-conv-bf16.safetensors` (`clade:DES-419`, `clade:DES-421`).
 
 use std::{path::Path, sync::Arc};
 
+use half::bf16;
 use ltfx_core::VideoLatentShape;
 use ltfx_metal_runtime::{
-    MetalBuffer, MetalContext, MetalResidencySet, SafetensorsReader, VaeMetalOps,
+    LinearWeight, MetalBuffer, MetalContext, MetalOps, MetalResidencySet, SafetensorsReader,
+    VaeMetalOps,
 };
 
 use crate::VaeError;
+
+/// Cap temporary `im2col` matrix at 64 MiB (`32_000_000` BF16 elements).
+const MAX_IM2COL_ELEMS: usize = 32_000_000;
 
 /// Decoded RGB24 video frame sequence `[num_frames][height * width * 3]`.
 #[derive(Debug, Clone)]
@@ -25,8 +30,8 @@ pub struct DecodedVideoFrames {
 
 #[derive(Debug)]
 struct Conv3dWeights {
-    weight: MetalBuffer,
-    bias: MetalBuffer,
+    weight: LinearWeight,
+    c_in: usize,
     c_out: usize,
 }
 
@@ -37,8 +42,8 @@ impl Conv3dWeights {
         res: &mut MetalResidencySet,
         prefix: &str,
     ) -> Result<Self, VaeError> {
-        let w_key = format!("{prefix}.conv.weight");
-        let b_key = format!("{prefix}.conv.bias");
+        let conv_prefix = format!("{prefix}.conv");
+        let w_key = format!("{conv_prefix}.weight");
         let info = reader
             .tensor_info(&w_key)
             .ok_or_else(|| VaeError::Config(format!("missing video VAE tensor '{w_key}'")))?;
@@ -48,14 +53,12 @@ impl Conv3dWeights {
                 info.shape
             )));
         }
-        let weight = reader.load_f32_tensor(ctx, &w_key)?;
-        let bias = reader.load_f32_tensor(ctx, &b_key)?;
-        res.add_buffer(&weight);
-        res.add_buffer(&bias);
+        let weight = reader.load_conv3d_nhwc_bf16(ctx, &conv_prefix)?;
+        weight.add_to_residency(res);
         Ok(Self {
             weight,
-            bias,
             c_out: info.shape[0],
+            c_in: info.shape[1],
         })
     }
 }
@@ -76,10 +79,12 @@ enum UpBlock {
     },
 }
 
-/// Convolutional 3D Video VAE Decoder (`CausalVideoAutoencoder`, `patch_size = 4`, `pixel_norm`).
+/// Convolutional 3D Video VAE Decoder (`CausalVideoAutoencoder`, `patch_size = 4`, `pixel_norm`)
+/// running Channels-Last `[T, H, W, C]` BF16 with chunked `im2col` + Metal 4 NAX BF16 GEMM.
 pub struct ConvVideoDecoder {
     ctx: Arc<MetalContext>,
-    ops: Arc<VaeMetalOps>,
+    ops: Arc<MetalOps>,
+    vae_ops: Arc<VaeMetalOps>,
     mean: Vec<f32>,
     std: Vec<f32>,
     patch_size: usize,
@@ -113,7 +118,8 @@ impl ConvVideoDecoder {
     /// Returns [`VaeError`] if checkpoint metadata or tensors are invalid.
     pub fn load(
         ctx: Arc<MetalContext>,
-        ops: Arc<VaeMetalOps>,
+        ops: Arc<MetalOps>,
+        vae_ops: Arc<VaeMetalOps>,
         path: &Path,
     ) -> Result<Self, VaeError> {
         let reader = SafetensorsReader::open_file(path)?;
@@ -215,6 +221,7 @@ impl ConvVideoDecoder {
         Ok(Self {
             ctx,
             ops,
+            vae_ops,
             mean,
             std,
             patch_size,
@@ -224,6 +231,12 @@ impl ConvVideoDecoder {
             conv_out,
             residency,
         })
+    }
+
+    /// Total GPU weight bytes pinned in this decoder's residency set.
+    #[must_use]
+    pub const fn weight_bytes(&self) -> usize {
+        self.residency.total_bytes()
     }
 
     /// Reads `(mean-of-means, std-of-means)` per-channel statistics from a Video VAE checkpoint
@@ -287,108 +300,206 @@ impl ConvVideoDecoder {
         self.decode_tiled_spatial(&denorm, c, t, h, w, 20, 4)
     }
 
+    /// Streams decoded RGB24 pixel frames in temporal windows to `on_chunk` (`clade:DES-421` P2.3),
+    /// overlapping Video VAE execution with downstream hardware VideoToolbox encoding and capping
+    /// peak frame-buffer memory on long videos (`97f` / `121f+`).
+    ///
+    /// Returns `(total_pixel_frames, pixel_height, pixel_width)`.
+    ///
+    /// # Errors
+    /// Returns [`VaeError`] on shape mismatch, GPU error, or callback error.
+    pub fn decode_streaming<F>(
+        &self,
+        latent_cthw: &[f32],
+        shape: VideoLatentShape,
+        mut on_chunk: F,
+    ) -> Result<(usize, usize, usize), VaeError>
+    where
+        F: FnMut(&[u8]) -> Result<(), VaeError>,
+    {
+        let (c, t, h, w) = (shape.channels, shape.frames, shape.height, shape.width);
+        if latent_cthw.len() != c * t * h * w {
+            return Err(VaeError::Config(format!(
+                "video VAE input len {} != [{c},{t},{h},{w}]",
+                latent_cthw.len()
+            )));
+        }
+
+        // Short videos (<= 49 pixel frames, t <= 7) decode in a single pass with zero temporal seam.
+        if t <= 7 {
+            let decoded = self.decode(latent_cthw, shape)?;
+            on_chunk(&decoded.rgb24)?;
+            return Ok((decoded.num_frames, decoded.height, decoded.width));
+        }
+
+        let s_t = self.temporal_scale();
+        let windows = compute_temporal_windows(t, 4, s_t);
+        let mut total_frames = 0usize;
+        let mut out_h = 0usize;
+        let mut out_w = 0usize;
+
+        for win in windows {
+            let win_t = win.lat_end - win.lat_start;
+            let mut sub = vec![0.0_f32; c * win_t * h * w];
+            let hw = h * w;
+            for ci in 0..c {
+                for lt in 0..win_t {
+                    let src_off = (ci * t + (win.lat_start + lt)) * hw;
+                    let dst_off = (ci * win_t + lt) * hw;
+                    sub[dst_off..dst_off + hw].copy_from_slice(&latent_cthw[src_off..src_off + hw]);
+                }
+            }
+            let sub_shape = VideoLatentShape {
+                batch: shape.batch,
+                channels: c,
+                frames: win_t,
+                height: h,
+                width: w,
+            };
+            let decoded = self.decode(&sub, sub_shape)?;
+            out_h = decoded.height;
+            out_w = decoded.width;
+            let frame_bytes = out_h * out_w * 3;
+            let lo = win.px_lo * frame_bytes;
+            let hi = win.px_hi * frame_bytes;
+            on_chunk(&decoded.rgb24[lo..hi])?;
+            total_frames += win.px_hi - win.px_lo;
+        }
+
+        Ok((total_frames, out_h, out_w))
+    }
+
+    fn temporal_scale(&self) -> usize {
+        let mut s_t = 1usize;
+        for blk in &self.up_blocks {
+            if let UpBlock::DepthToSpace { stride, .. } = blk {
+                s_t *= stride.0;
+            }
+        }
+        s_t
+    }
+
+    /// Executes a 3x3x3 Conv3D on Channels-Last `[T, H, W, C_in]` BF16 via chunked
+    /// `im2col_3d_nhwc_bf16` + Metal 4 NAX BF16 GEMM (`bf16_gemm_nax_64` / `32` / `m3`).
+    #[allow(clippy::too_many_arguments)]
+    fn conv3d_nax(
+        &self,
+        x: &MetalBuffer,
+        conv: &Conv3dWeights,
+        y: &MetalBuffer,
+        col_buf: &MetalBuffer,
+        t: usize,
+        h: usize,
+        w: usize,
+        temporal_mode: u32,
+    ) -> Result<(), VaeError> {
+        let total_m = t * h * w;
+        let k_dim = 27 * conv.c_in;
+        let max_m = (col_buf.byte_len() / (2 * k_dim)).max(1);
+
+        let mut m_start = 0usize;
+        while m_start < total_m {
+            let m_count = (total_m - m_start).min(max_m);
+            let b = self.ctx.begin_batch()?;
+            let col_slice = col_buf.subslice(0, m_count * k_dim * 2)?;
+            self.vae_ops.im2col_3d_nhwc_bf16(
+                &b,
+                x.as_slice(),
+                col_slice,
+                t,
+                h,
+                w,
+                conv.c_in,
+                m_start,
+                m_count,
+                temporal_mode,
+            )?;
+            self.ops.barrier(&b);
+            let out_slice = y.subslice(m_start * conv.c_out * 2, m_count * conv.c_out * 2)?;
+            self.ops
+                .linear_pre_rotated(&b, col_slice, &conv.weight, out_slice, m_count)?;
+            b.commit_and_wait()?;
+            m_start += m_count;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn decode_tile(
         &self,
-        denorm: &[f32],
+        denorm_cthw: &[f32],
         c_in: usize,
         mut t: usize,
         mut h: usize,
         mut w: usize,
     ) -> Result<DecodedVideoFrames, VaeError> {
         let temporal_mode = if self.causal { 2u32 } else { 1u32 };
-        let x0 = self.ctx.buffer_from_slice(denorm)?;
-        let mut c = self.conv_in.c_out;
-        let mut cur = self.ctx.alloc_buffer(c * t * h * w * 4)?;
-        {
-            let b = self.ctx.begin_batch()?;
-            self.ops.conv3d_temporal_mode(
-                &b,
-                x0.as_slice(),
-                &self.conv_in.weight,
-                Some(&self.conv_in.bias),
-                cur.as_slice(),
-                c_in,
-                c,
-                t,
-                h,
-                w,
-                (3, 3, 3),
-                temporal_mode,
-            )?;
-            b.commit_and_wait()?;
+
+        // Convert denormalized FP32 [C, T, H, W] -> Channels-Last [T, H, W, C] BF16.
+        let spatial0 = t * h * w;
+        let mut x0_nhwc = vec![bf16::ZERO; spatial0 * c_in];
+        for s in 0..spatial0 {
+            let dst = s * c_in;
+            for ci in 0..c_in {
+                x0_nhwc[dst + ci] = bf16::from_f32(denorm_cthw[ci * spatial0 + s]);
+            }
         }
+        let x0 = self.ctx.buffer_from_slice(&x0_nhwc)?;
+
+        // Single reusable 64 MiB im2col scratch buffer for the entire decode pass.
+        let col_buf = self.ctx.alloc_buffer(MAX_IM2COL_ELEMS * 2)?;
+
+        let mut c = self.conv_in.c_out;
+        let mut cur = self.ctx.alloc_buffer(t * h * w * c * 2)?;
+        self.conv3d_nax(&x0, &self.conv_in, &cur, &col_buf, t, h, w, temporal_mode)?;
+        drop(x0);
 
         for blk in &self.up_blocks {
             match blk {
                 UpBlock::ResBlocks(res_vec) => {
+                    let spatial = t * h * w;
+                    let elems = spatial * c;
+                    let tmp1 = self.ctx.alloc_buffer(elems * 2)?;
+                    let tmp2 = self.ctx.alloc_buffer(elems * 2)?;
                     for rb in res_vec {
-                        let spatial = t * h * w;
-                        let elems = c * spatial;
-                        let tmp1 = self.ctx.alloc_buffer(elems * 4)?;
-                        let tmp2 = self.ctx.alloc_buffer(elems * 4)?;
-                        let b = self.ctx.begin_batch()?;
-                        self.ops.pixel_norm(
-                            &b,
-                            cur.as_slice(),
-                            tmp1.as_slice(),
-                            c,
-                            spatial,
-                            1e-6,
-                        )?;
-                        self.ops.barrier(&b);
-                        self.ops
-                            .silu_f32(&b, tmp1.as_slice(), tmp1.as_slice(), elems)?;
-                        self.ops.barrier(&b);
-                        self.ops.conv3d_temporal_mode(
-                            &b,
-                            tmp1.as_slice(),
-                            &rb.conv1.weight,
-                            Some(&rb.conv1.bias),
-                            tmp2.as_slice(),
-                            c,
-                            c,
-                            t,
-                            h,
-                            w,
-                            (3, 3, 3),
-                            temporal_mode,
-                        )?;
-                        self.ops.barrier(&b);
-                        self.ops.pixel_norm(
-                            &b,
-                            tmp2.as_slice(),
-                            tmp2.as_slice(),
-                            c,
-                            spatial,
-                            1e-6,
-                        )?;
-                        self.ops.barrier(&b);
-                        self.ops
-                            .silu_f32(&b, tmp2.as_slice(), tmp2.as_slice(), elems)?;
-                        self.ops.barrier(&b);
-                        self.ops.conv3d_temporal_mode(
-                            &b,
-                            tmp2.as_slice(),
-                            &rb.conv2.weight,
-                            Some(&rb.conv2.bias),
-                            tmp1.as_slice(),
-                            c,
-                            c,
-                            t,
-                            h,
-                            w,
-                            (3, 3, 3),
-                            temporal_mode,
-                        )?;
-                        self.ops.barrier(&b);
-                        self.ops.add_f32(
-                            &b,
-                            tmp1.as_slice(),
-                            cur.as_slice(),
-                            cur.as_slice(),
-                            elems,
-                        )?;
-                        b.commit_and_wait()?;
+                        {
+                            let b = self.ctx.begin_batch()?;
+                            self.vae_ops.pixel_norm_silu_nhwc_bf16(
+                                &b,
+                                cur.as_slice(),
+                                tmp1.as_slice(),
+                                spatial,
+                                c,
+                                1e-6,
+                            )?;
+                            b.commit_and_wait()?;
+                        }
+                        self.conv3d_nax(&tmp1, &rb.conv1, &tmp2, &col_buf, t, h, w, temporal_mode)?;
+                        {
+                            let b = self.ctx.begin_batch()?;
+                            self.vae_ops.pixel_norm_silu_nhwc_bf16(
+                                &b,
+                                tmp2.as_slice(),
+                                tmp2.as_slice(),
+                                spatial,
+                                c,
+                                1e-6,
+                            )?;
+                            b.commit_and_wait()?;
+                        }
+                        self.conv3d_nax(&tmp2, &rb.conv2, &tmp1, &col_buf, t, h, w, temporal_mode)?;
+                        {
+                            let b = self.ctx.begin_batch()?;
+                            self.ops.add_scaled(
+                                &b,
+                                tmp1.as_slice(),
+                                cur.as_slice(),
+                                cur.as_slice(),
+                                elems,
+                                1.0,
+                            )?;
+                            b.commit_and_wait()?;
+                        }
                     }
                 }
                 UpBlock::DepthToSpace {
@@ -397,39 +508,27 @@ impl ConvVideoDecoder {
                     c_out,
                 } => {
                     let (st, sh, sw) = *stride;
-                    let conv_out_buf = self.ctx.alloc_buffer(conv.c_out * t * h * w * 4)?;
+                    let conv_out_buf = self.ctx.alloc_buffer(t * h * w * conv.c_out * 2)?;
                     let t_out = if st > 1 { t * st - (st - 1) } else { t };
                     let h_out = h * sh;
                     let w_out = w * sw;
-                    let next = self.ctx.alloc_buffer(*c_out * t_out * h_out * w_out * 4)?;
-                    let b = self.ctx.begin_batch()?;
-                    self.ops.conv3d_temporal_mode(
-                        &b,
-                        cur.as_slice(),
-                        &conv.weight,
-                        Some(&conv.bias),
-                        conv_out_buf.as_slice(),
-                        c,
-                        conv.c_out,
-                        t,
-                        h,
-                        w,
-                        (3, 3, 3),
-                        temporal_mode,
-                    )?;
-                    self.ops.barrier(&b);
-                    self.ops.depth_to_space_3d(
-                        &b,
-                        conv_out_buf.as_slice(),
-                        next.as_slice(),
-                        *c_out,
-                        t,
-                        h,
-                        w,
-                        *stride,
-                        true,
-                    )?;
-                    b.commit_and_wait()?;
+                    let next = self.ctx.alloc_buffer(t_out * h_out * w_out * *c_out * 2)?;
+                    self.conv3d_nax(&cur, conv, &conv_out_buf, &col_buf, t, h, w, temporal_mode)?;
+                    {
+                        let b = self.ctx.begin_batch()?;
+                        self.vae_ops.depth_to_space_3d_nhwc_bf16(
+                            &b,
+                            conv_out_buf.as_slice(),
+                            next.as_slice(),
+                            *c_out,
+                            t,
+                            h,
+                            w,
+                            *stride,
+                            true,
+                        )?;
+                        b.commit_and_wait()?;
+                    }
                     cur = next;
                     c = *c_out;
                     t = t_out;
@@ -439,50 +538,48 @@ impl ConvVideoDecoder {
             }
         }
 
-        // Final PixelNorm -> SiLU -> conv_out -> unpatchify(patch_size)
+        // Final PixelNorm + SiLU -> conv_out -> unpatchify(patch_size)
         let spatial = t * h * w;
-        let elems = c * spatial;
-        let norm_buf = self.ctx.alloc_buffer(elems * 4)?;
+        let norm_buf = self.ctx.alloc_buffer(spatial * c * 2)?;
         let out_c = self.conv_out.c_out;
-        let patched_buf = self.ctx.alloc_buffer(out_c * spatial * 4)?;
+        let patched_buf = self.ctx.alloc_buffer(spatial * out_c * 2)?;
         {
             let b = self.ctx.begin_batch()?;
-            self.ops
-                .pixel_norm(&b, cur.as_slice(), norm_buf.as_slice(), c, spatial, 1e-6)?;
-            self.ops.barrier(&b);
-            self.ops
-                .silu_f32(&b, norm_buf.as_slice(), norm_buf.as_slice(), elems)?;
-            self.ops.barrier(&b);
-            self.ops.conv3d_temporal_mode(
+            self.vae_ops.pixel_norm_silu_nhwc_bf16(
                 &b,
+                cur.as_slice(),
                 norm_buf.as_slice(),
-                &self.conv_out.weight,
-                Some(&self.conv_out.bias),
-                patched_buf.as_slice(),
+                spatial,
                 c,
-                out_c,
-                t,
-                h,
-                w,
-                (3, 3, 3),
-                temporal_mode,
+                1e-6,
             )?;
             b.commit_and_wait()?;
         }
+        self.conv3d_nax(
+            &norm_buf,
+            &self.conv_out,
+            &patched_buf,
+            &col_buf,
+            t,
+            h,
+            w,
+            temporal_mode,
+        )?;
 
-        let patched: Vec<f32> = patched_buf.read_vec(0, out_c * spatial)?;
+        let patched: Vec<bf16> = patched_buf.read_vec(0, spatial * out_c)?;
         let ps = self.patch_size;
         let px_h = h * ps;
         let px_w = w * ps;
         let mut rgb24 = vec![0u8; t * px_h * px_w * 3];
 
-        // Unpatchify `[3 * ps * ps, T, H, W]` -> `[T, H * ps, W * ps, 3]` RGB24.
+        // Unpatchify Channels-Last `[T, H, W, 3 * ps * ps]` -> `[T, H * ps, W * ps, 3]` RGB24.
         for ft in 0..t {
             for hi in 0..h {
                 for wi in 0..w {
+                    let pix_base = ((ft * h + hi) * w + wi) * out_c;
                     for ph in 0..ps {
+                        let y_px = hi * ps + ph;
                         for pw in 0..ps {
-                            let y_px = hi * ps + ph;
                             let x_px = wi * ps + pw;
                             let dst = ((ft * px_h + y_px) * px_w + x_px) * 3;
                             for ch in 0..3 {
@@ -490,8 +587,9 @@ impl ConvVideoDecoder {
                                 // `rearrange(x, "b (c p r q) f h w -> b c (f p) (h q) (w r)")`
                                 // where `r` (width `pw`) precedes `q` (height `ph`).
                                 let pc = (ch * ps + pw) * ps + ph;
-                                let src = ((pc * t + ft) * h + hi) * w + wi;
-                                let val = (patched[src].clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0;
+                                let val = (patched[pix_base + pc].to_f32().clamp(-1.0, 1.0) * 0.5
+                                    + 0.5)
+                                    * 255.0;
                                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                                 {
                                     rgb24[dst + ch] = val.round().clamp(0.0, 255.0) as u8;
@@ -658,4 +756,70 @@ fn parse_vae_cfg(
         raw.clone()
     };
     Ok(root.get("vae").cloned().unwrap_or(root))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TemporalWindow {
+    lat_start: usize,
+    lat_end: usize,
+    px_lo: usize,
+    px_hi: usize,
+}
+
+/// Partitions `total_lat_frames` into overlapping temporal windows so each window has 1 latent
+/// frame of left/right temporal context while emitting exact contiguous pixel frame ranges summing
+/// to `1 + (total_lat_frames - 1) * s_t` (or `total_lat_frames` when `s_t == 1`).
+fn compute_temporal_windows(
+    total_lat_frames: usize,
+    max_emit_win: usize,
+    s_t: usize,
+) -> Vec<TemporalWindow> {
+    let win = max_emit_win.max(2);
+    let mut windows = Vec::new();
+    let mut emit_start = 0usize;
+    while emit_start < total_lat_frames {
+        let emit_end = (emit_start + win).min(total_lat_frames);
+        let lat_start = emit_start.saturating_sub(1);
+        let lat_end = if emit_end < total_lat_frames {
+            (emit_end + 1).min(total_lat_frames)
+        } else {
+            emit_end
+        };
+        let (px_lo, px_hi) = if s_t <= 1 {
+            (emit_start - lat_start, emit_end - lat_start)
+        } else if emit_start == 0 {
+            (0, 1 + (emit_end - 1) * s_t)
+        } else {
+            let local_lo = emit_start - lat_start;
+            let local_hi = emit_end - lat_start;
+            (1 + (local_lo - 1) * s_t, 1 + (local_hi - 1) * s_t)
+        };
+        windows.push(TemporalWindow {
+            lat_start,
+            lat_end,
+            px_lo,
+            px_hi,
+        });
+        emit_start = emit_end;
+    }
+    windows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temporal_windows_cover_exact_pixel_frame_count() {
+        for &lat_t in &[1usize, 3, 7, 8, 13, 16] {
+            let wins = compute_temporal_windows(lat_t, 4, 8);
+            let emitted: usize = wins.iter().map(|w| w.px_hi - w.px_lo).sum();
+            let expected = 1 + (lat_t - 1) * 8;
+            assert_eq!(emitted, expected, "mismatch for lat_t={lat_t}: {wins:?}");
+            for w in &wins {
+                let win_px = 1 + (w.lat_end - w.lat_start - 1) * 8;
+                assert!(w.px_lo < w.px_hi && w.px_hi <= win_px);
+            }
+        }
+    }
 }

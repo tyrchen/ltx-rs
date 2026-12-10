@@ -9,8 +9,8 @@ pub mod ops;
 pub mod vae_ops;
 
 pub use context::{
-    BufferSlice, CommandBatch, MetalBuffer, MetalContext, MetalResidencySet, PodElement,
-    ScratchArena,
+    BufferSlice, CommandBatch, InflightBatch, MetalBuffer, MetalContext, MetalResidencySet,
+    PodElement, ScratchArena,
 };
 pub use error::MetalError;
 pub use loader::{

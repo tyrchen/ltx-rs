@@ -441,3 +441,158 @@ kernel void depth_to_space_3d_f32(
     ulong out_idx = (((ulong)oc * (ulong)t_out + (ulong)ot) * (ulong)h_out + (ulong)oh) * (ulong)w_out + (ulong)ow;
     y[out_idx] = x[in_idx];
 }
+
+// ============================================================================
+// P0.1: High-Throughput Channels-Last [T, H, W, C] BF16 Video VAE Kernels
+// ============================================================================
+
+/// Extracts a 3x3x3 im2col patch matrix `col[m_count, 27 * c_in]` (BF16) from a
+/// Channels-Last tensor `x[t_dim, h_dim, w_dim, c_in]` (BF16) for flattened output
+/// pixel indices `m in [m_start, m_start + m_count)` where `m = (ot * h_dim + oh) * w_dim + ow`.
+///
+/// Channel packing inside each row matches weights permuted to `[C_out, 3, 3, 3, C_in]`,
+/// enabling 100% coalesced `bfloat4` copies and direct Metal 4 NAX BF16 GEMM dispatch.
+/// `temporal_pad_mode`: 0 = zero, 1 = symmetric edge-replicate, 2 = causal edge-replicate.
+/// Grid: `(c_in, 27, m_count)` threads (or `(c_in/4, 27, m_count)` vectorized when `c_in % 4 == 0`).
+kernel void im2col_3d_nhwc_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device bfloat* col [[buffer(1)]],
+    constant uint& t_dim [[buffer(2)]],
+    constant uint& h_dim [[buffer(3)]],
+    constant uint& w_dim [[buffer(4)]],
+    constant uint& c_in [[buffer(5)]],
+    constant uint& m_start [[buffer(6)]],
+    constant uint& m_count [[buffer(7)]],
+    constant uint& temporal_pad_mode [[buffer(8)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint local_m = gid.z;
+    uint tap = gid.y;
+    uint c_vec = gid.x;
+    uint c4 = c_in >> 2;
+    if (local_m >= m_count || tap >= 27u || c_vec >= c4) return;
+
+    uint m = m_start + local_m;
+    uint hw = h_dim * w_dim;
+    uint ot = m / hw;
+    uint rem = m % hw;
+    uint oh = rem / w_dim;
+    uint ow = rem % w_dim;
+
+    uint dt = tap / 9u;
+    uint rem_tap = tap % 9u;
+    uint dh = rem_tap / 3u;
+    uint dw = rem_tap % 3u;
+
+    int pad_t = (temporal_pad_mode == 2u) ? 2 : 1;
+    int it = int(ot) + int(dt) - pad_t;
+    int ih = int(oh) + int(dh) - 1;
+    int iw = int(ow) + int(dw) - 1;
+
+    bool valid = (ih >= 0 && ih < int(h_dim) && iw >= 0 && iw < int(w_dim));
+    if (valid) {
+        if (it < 0) {
+            if (temporal_pad_mode != 0u) it = 0;
+            else valid = false;
+        } else if (it >= int(t_dim)) {
+            if (temporal_pad_mode != 0u) it = int(t_dim) - 1;
+            else valid = false;
+        }
+    }
+
+    ulong dst_base = ((ulong)local_m * 27ul + (ulong)tap) * (ulong)c_in + (ulong)(c_vec << 2);
+    if (valid) {
+        ulong src_pixel = ((ulong)it * (ulong)h_dim + (ulong)ih) * (ulong)w_dim + (ulong)iw;
+        ulong src_base = src_pixel * (ulong)c_in + (ulong)(c_vec << 2);
+        *reinterpret_cast<device bfloat4*>(col + dst_base) =
+            *reinterpret_cast<device const bfloat4*>(x + src_base);
+    } else {
+        *reinterpret_cast<device bfloat4*>(col + dst_base) = bfloat4(bfloat(0.0f));
+    }
+}
+
+/// Fused PixelNorm + SiLU over Channels-Last `[num_pixels, channels]` BF16:
+///   `norm = x * rsqrt(mean_c(x^2) + eps)`
+///   `y = norm / (1 + exp(-norm))`
+/// Grid: `(num_pixels, 1, 1)` threadgroups, Threadgroup: `(256, 1, 1)`.
+kernel void pixel_norm_silu_nhwc_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device bfloat* y [[buffer(1)]],
+    constant uint& channels [[buffer(2)]],
+    constant float& eps [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    device const bfloat* x_row = x + (ulong)row * (ulong)channels;
+    device bfloat* y_row = y + (ulong)row * (ulong)channels;
+
+    float sum_sq = 0.0f;
+    for (uint c = tid; c < channels; c += 256) {
+        float v = float(x_row[c]);
+        sum_sq = fma(v, v, sum_sq);
+    }
+    sum_sq = simd_sum(sum_sq);
+
+    threadgroup float sg_sums[8];
+    if (lane == 0) sg_sums[sgitg] = sum_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0) {
+        float v = (lane < 8) ? sg_sums[lane] : 0.0f;
+        float total = simd_sum(v);
+        if (lane == 0) sg_sums[0] = rsqrt(total / float(channels) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = sg_sums[0];
+
+    for (uint c = tid; c < channels; c += 256) {
+        float v = float(x_row[c]) * inv_rms;
+        y_row[c] = bfloat(v / (1.0f + exp(-v)));
+    }
+}
+
+/// Channels-Last 3D Depth-to-Space rearrangement in BF16:
+/// `x[T_in, H_in, W_in, c_out * st * sh * sw]` -> `y[T_out, H_in * sh, W_in * sw, c_out]`.
+/// Grid: `(c_out, W_in * sw, T_out * H_in * sh)` threads.
+kernel void depth_to_space_3d_nhwc_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device bfloat* y [[buffer(1)]],
+    constant uint& c_out [[buffer(2)]],
+    constant uint& t_in [[buffer(3)]],
+    constant uint& h_in [[buffer(4)]],
+    constant uint& w_in [[buffer(5)]],
+    constant uint& st [[buffer(6)]],
+    constant uint& sh [[buffer(7)]],
+    constant uint& sw [[buffer(8)]],
+    constant uint& trim_first_t [[buffer(9)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint w_out = w_in * sw;
+    uint h_out = h_in * sh;
+    uint t_offset = (trim_first_t != 0 && st > 1) ? (st - 1) : 0u;
+    uint t_out = t_in * st - t_offset;
+
+    uint oc = gid.x;
+    uint ow = gid.y;
+    uint th = gid.z;
+    if (oc >= c_out || ow >= w_out || th >= t_out * h_out) return;
+
+    uint ot = th / h_out;
+    uint oh = th % h_out;
+    uint full_t = ot + t_offset;
+
+    uint it = full_t / st;
+    uint rt = full_t % st;
+    uint ih = oh / sh;
+    uint rh = oh % sh;
+    uint iw = ow / sw;
+    uint rw = ow % sw;
+
+    uint c_in = c_out * st * sh * sw;
+    uint ic = ((oc * st + rt) * sh + rh) * sw + rw;
+    ulong in_idx = (((ulong)it * (ulong)h_in + (ulong)ih) * (ulong)w_in + (ulong)iw) * (ulong)c_in + (ulong)ic;
+    ulong out_idx = (((ulong)ot * (ulong)h_out + (ulong)oh) * (ulong)w_out + (ulong)ow) * (ulong)c_out + (ulong)oc;
+    y[out_idx] = x[in_idx];
+}

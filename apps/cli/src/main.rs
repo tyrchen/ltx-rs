@@ -12,11 +12,31 @@ use std::{
 };
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use half::bf16;
-use ltfx_core::GenerationConfig;
+use ltfx_core::{GenerationConfig, QualityPreset};
 use ltfx_metal_runtime::{LinearWeight, MetalContext, MetalOps, SafetensorsReader, ScratchArena};
 use ltfx_pipeline::{LtxPipeline, ModelRegistry, default_models_dir, default_outputs_dir};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliPreset {
+    /// Fast 1-stage preview (384x256, 256 text tokens).
+    Draft,
+    /// Balanced HD output (768x512, 2-step Stage 2, 256 text tokens).
+    Balanced,
+    /// Full cinema quality (1536x1024, 3-step Stage 2, 1024 text tokens).
+    Cinema,
+}
+
+impl From<CliPreset> for QualityPreset {
+    fn from(value: CliPreset) -> Self {
+        match value {
+            CliPreset::Draft => Self::Draft,
+            CliPreset::Balanced => Self::Balanced,
+            CliPreset::Cinema => Self::Cinema,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -47,12 +67,15 @@ enum Command {
         /// Output MP4 path.
         #[arg(short, long, default_value = "output.mp4")]
         output: PathBuf,
-        /// Stage-1 height in pixels (default 512; Stage-2 doubles to 1024).
-        #[arg(long, default_value_t = 512)]
-        height: usize,
-        /// Stage-1 width in pixels (default 768; Stage-2 doubles to 1536).
-        #[arg(long, default_value_t = 768)]
-        width: usize,
+        /// Speed/quality preset (`draft`, `balanced`, `cinema`); individual flags override it.
+        #[arg(long, value_enum)]
+        preset: Option<CliPreset>,
+        /// Stage-1 height in pixels (default 512, or set by `--preset`; Stage-2 doubles it).
+        #[arg(long)]
+        height: Option<usize>,
+        /// Stage-1 width in pixels (default 768, or set by `--preset`; Stage-2 doubles it).
+        #[arg(long)]
+        width: Option<usize>,
         /// Frame count (must satisfy `(frames - 1) % 8 == 0`, e.g. 17, 25, 49, 97, 121).
         #[arg(long, default_value_t = 49)]
         frames: usize,
@@ -65,6 +88,12 @@ enum Command {
         /// Skip Stage-2 x2 spatial refinement (faster preview).
         #[arg(long)]
         one_stage: bool,
+        /// Use official 2-step Stage-2 refinement schedule (`[0.625, 0.4, 0.0]`, ~33% faster Stage 2).
+        #[arg(long)]
+        fast_stage2: bool,
+        /// Text context length passed to DiT cross-attention (multiple of 128; e.g. 256, 512, 1024).
+        #[arg(long)]
+        text_context_len: Option<usize>,
         /// Disable synchronized audio generation.
         #[arg(long)]
         no_audio: bool,
@@ -113,27 +142,49 @@ async fn main() -> Result<()> {
         Command::Generate {
             prompt,
             output,
+            preset,
             height,
             width,
             frames,
             fps,
             seed,
             one_stage,
+            fast_stage2,
+            text_context_len,
             no_audio,
-        } => cmd_generate(
-            &registry,
-            &prompt,
-            &output,
-            GenerationConfig {
-                seed,
-                stage1_height: height,
-                stage1_width: width,
-                num_frames: frames,
-                frame_rate: fps,
-                two_stage: !one_stage,
-                enable_audio: !no_audio,
-            },
-        ),
+        } => {
+            let mut cfg = if let Some(p) = preset {
+                QualityPreset::from(p).to_config(seed, frames, fps, !no_audio)
+            } else {
+                GenerationConfig {
+                    seed,
+                    stage1_height: 512,
+                    stage1_width: 768,
+                    num_frames: frames,
+                    frame_rate: fps,
+                    two_stage: true,
+                    enable_audio: !no_audio,
+                    text_context_len: 1024,
+                    fast_stage2: false,
+                }
+            };
+            if let Some(h) = height {
+                cfg.stage1_height = h;
+            }
+            if let Some(w) = width {
+                cfg.stage1_width = w;
+            }
+            if one_stage {
+                cfg.two_stage = false;
+            }
+            if fast_stage2 {
+                cfg.fast_stage2 = true;
+            }
+            if let Some(ctx_len) = text_context_len {
+                cfg.text_context_len = ctx_len;
+            }
+            cmd_generate(&registry, &prompt, &output, cfg)
+        }
         Command::Serve {
             host,
             port,
