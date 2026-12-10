@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LTFX Studio — LTX-2.5 8-bit Metal 4 NAX</title>
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span class="brand-title">LTFX Studio</span>
+      <span class="badge badge-accent">LTX-2.5 8-bit INT8-ConvRot</span>
+    </div>
+    <div class="telemetry">
+      <span id="gpu-badge" class="badge">Probing GPU…</span>
+      <span id="nax-badge" class="badge">Metal</span>
+      <span id="mem-badge" class="badge">VRAM —</span>
+      <button id="models-pill" class="badge badge-btn" type="button">Models —</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Panel: Generation Controls -->
+    <aside class="panel controls-panel">
+      <div class="panel-header">
+        <h2>Prompt &amp; Parameters</h2>
+        <span class="hint">⌘ + Enter to generate</span>
+      </div>
+
+      <label class="field-label" for="prompt-input">Scene &amp; Sound Prompt</label>
+      <textarea
+        id="prompt-input"
+        rows="6"
+        placeholder="Describe camera movement, lighting, action, and synchronized sound effects or ambience..."
+      >A cinematic tracking shot through a rain-soaked Tokyo neon alley at midnight, glowing reflections shimmering across wet asphalt, soft jazz drifting from an open doorway as raindrops patter steadily on umbrellas, 35mm anamorphic lens.</textarea>
+
+      <div class="presets">
+        <button class="preset-chip" type="button" data-preset="cyberpunk">Neon Rain Alley</button>
+        <button class="preset-chip" type="button" data-preset="coffee">Macro Espresso</button>
+        <button class="preset-chip" type="button" data-preset="ocean">Stormy Lighthouse</button>
+        <button class="preset-chip" type="button" data-preset="forest">Morning Bamboo</button>
+        <button class="preset-chip" type="button" data-preset="space">Orbital Sunrise</button>
+      </div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label class="field-label" for="res-select">Base Resolution (Stage 1)</label>
+          <select id="res-select">
+            <option value="256x384">256 × 384 (Fast Draft)</option>
+            <option value="512x768" selected>512 × 768 (Landscape)</option>
+            <option value="768x512">768 × 512 (Portrait)</option>
+            <option value="512x512">512 × 512 (Square)</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label class="field-label" for="frames-select">Frames @ 24 fps</label>
+          <select id="frames-select">
+            <option value="17">17 frames (0.7s · Ultra Fast)</option>
+            <option value="25">25 frames (1.0s · Quick)</option>
+            <option value="49" selected>49 frames (2.0s · Standard)</option>
+            <option value="97">97 frames (4.0s · Extended)</option>
+            <option value="121">121 frames (5.0s · Full)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label class="field-label" for="seed-input">Seed</label>
+          <div class="seed-row">
+            <input id="seed-input" type="number" min="0" value="42" />
+            <button id="seed-random" class="icon-btn" type="button" title="Randomize seed">🎲</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="field-label">Final Output</label>
+          <div id="final-res-preview" class="readonly-pill">1024 × 1536 · 49f</div>
+        </div>
+      </div>
+
+      <div class="toggles">
+        <label class="toggle-row">
+          <input id="two-stage-toggle" type="checkbox" checked />
+          <span>
+            <strong>Two-Stage ×2 Spatial Upscale</strong>
+            <small>8-step Stage 1 → x2 Latent Upscaler → 3-step refinement</small>
+          </span>
+        </label>
+
+        <label class="toggle-row">
+          <input id="audio-toggle" type="checkbox" checked />
+          <span>
+            <strong>Synchronized 48 kHz Stereo Audio</strong>
+            <small>Joint AV DiT + Audio VAE + BigVGAN v2 Vocoder</small>
+          </span>
+        </label>
+      </div>
+
+      <button id="generate-btn" class="primary-btn" type="button">
+        <span id="generate-btn-label">Generate Video</span>
+      </button>
+
+      <div id="error-banner" class="error-banner hidden"></div>
+    </aside>
+
+    <!-- Center Panel: Cinema Viewport -->
+    <section class="panel stage-panel">
+      <div class="viewport" id="viewport">
+        <div id="empty-state" class="empty-state">
+          <div class="empty-icon">▶</div>
+          <h3>Apple Silicon Native Video Studio</h3>
+          <p>Pure Rust · Metal 4 NAX · Zero Python · Zero MLX</p>
+          <p class="empty-sub">Write a prompt on the left and hit <strong>Generate Video</strong>.</p>
+        </div>
+
+        <video id="video-player" class="video-player hidden" controls autoplay loop playsinline></video>
+
+        <div id="progress-overlay" class="progress-overlay hidden">
+          <div class="progress-card">
+            <div class="stages-track">
+              <div class="stage-pill" data-stage="stage_a_gemma">Stage A · Gemma 4 12B</div>
+              <div class="stage-pill" data-stage="stage_b_dit_s1">Stage B · 22B DiT NAX</div>
+              <div class="stage-pill" data-stage="stage_c_decode">Stage C · VAE &amp; MP4</div>
+            </div>
+            <div class="progress-bar-wrap">
+              <div id="progress-bar-fill" class="progress-bar-fill" style="width: 0%"></div>
+            </div>
+            <div class="progress-meta">
+              <span id="progress-msg">Initializing Metal 4 NAX…</span>
+              <span id="progress-stats">0% · 0.0s</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="video-meta-bar" class="meta-bar hidden">
+        <div class="meta-info">
+          <div id="meta-prompt" class="meta-prompt"></div>
+          <div id="meta-pills" class="meta-pills"></div>
+        </div>
+        <div class="meta-actions">
+          <button id="reuse-seed-btn" class="secondary-btn" type="button">Reuse Seed</button>
+          <a id="download-mp4-btn" class="secondary-btn" href="#" download>Download MP4</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Panel: History & Models -->
+    <aside class="panel sidebar-panel">
+      <div class="tabs">
+        <button class="tab active" data-tab="history" type="button">Gallery (<span id="history-count">0</span>)</button>
+        <button class="tab" data-tab="models" type="button">Models</button>
+      </div>
+
+      <div id="tab-history" class="tab-content active">
+        <div id="history-list" class="history-list"></div>
+      </div>
+
+      <div id="tab-models" class="tab-content">
+        <div class="models-header">
+          <p class="models-desc">Official <code>Lightricks/LTX-2.5</code> 8-bit INT8-ConvRot weights (~39.7 GiB total).</p>
+          <button id="download-models-btn" class="secondary-btn full-width" type="button">
+            Download Missing Weights
+          </button>
+        </div>
+        <div id="models-list" class="models-list"></div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,25 @@
+[package]
+name = "ltfx-gemma"
+description = "Pure-Metal Gemma 4 12B INT8-ConvRot text encoder and FeatureExtractorV2 for LTX-2.5."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+half.workspace = true
+ltfx-core.workspace = true
+ltfx-metal-runtime.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokenizers.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

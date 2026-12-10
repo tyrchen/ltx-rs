@@ -1,30 +1,87 @@
-//! CLI entry point for `ltfx-rs` (`info`, `bench`, `inspect`).
+//! CLI and embedded Web Studio entry point for `ltfx-rs` (`clade:RFC-89`, `clade:DES-419`).
 #![allow(clippy::print_stdout, clippy::cast_precision_loss)]
 
-use std::{path::PathBuf, sync::Arc, time::Instant};
+mod server;
+
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use half::bf16;
+use ltfx_core::GenerationConfig;
 use ltfx_metal_runtime::{LinearWeight, MetalContext, MetalOps, SafetensorsReader, ScratchArena};
+use ltfx_pipeline::{LtxPipeline, ModelRegistry, default_models_dir, default_outputs_dir};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "ltfx",
     version,
-    about = "Native Apple Metal 3/4 NAX inference engine for Lightricks LTX-2.5 (8-bit INT8-ConvRot)"
+    about = "Native Apple Metal 3/4 NAX inference engine & Web Studio for Lightricks LTX-2.5 (8-bit INT8-ConvRot)"
 )]
 struct Cli {
+    /// Directory storing LTX-2.5 8-bit safetensors weights.
+    #[arg(long, env = "LTFX_MODELS_DIR")]
+    models_dir: Option<PathBuf>,
+
     #[command(subcommand)]
     cmd: Command,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Display Apple Silicon GPU, Metal 4 NAX, ResidencySet, and memory budget information.
+    /// Display Apple Silicon GPU, Metal 4 NAX, ResidencySet, and local model status.
     Info,
-    /// Run real Apple Silicon GPU microbenchmarks for LTX-2.5 INT8-ConvRot GEMM, BF16 GEMM,
-    /// Block-FWHT, and FlashAttention workloads.
+    /// Download missing Lightricks/LTX-2.5 8-bit weights from Hugging Face (with HTTP resume).
+    Download,
+    /// Generate a synchronized audio-video MP4 locally via the Three-Stage Metal 4 NAX pipeline.
+    Generate {
+        /// Text prompt describing visuals and synchronized audio.
+        #[arg(short, long)]
+        prompt: String,
+        /// Output MP4 path.
+        #[arg(short, long, default_value = "output.mp4")]
+        output: PathBuf,
+        /// Stage-1 height in pixels (default 512; Stage-2 doubles to 1024).
+        #[arg(long, default_value_t = 512)]
+        height: usize,
+        /// Stage-1 width in pixels (default 768; Stage-2 doubles to 1536).
+        #[arg(long, default_value_t = 768)]
+        width: usize,
+        /// Frame count (must satisfy `(frames - 1) % 8 == 0`, e.g. 17, 25, 49, 97, 121).
+        #[arg(long, default_value_t = 49)]
+        frames: usize,
+        /// Video frame rate (Hz).
+        #[arg(long, default_value_t = 24.0)]
+        fps: f32,
+        /// Random seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Skip Stage-2 x2 spatial refinement (faster preview).
+        #[arg(long)]
+        one_stage: bool,
+        /// Disable synchronized audio generation.
+        #[arg(long)]
+        no_audio: bool,
+    },
+    /// Launch the embedded LTFX Web Video Studio HTTP/SSE server.
+    Serve {
+        /// Host address to bind.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Port to listen on.
+        #[arg(short, long, default_value_t = 8787)]
+        port: u16,
+        /// Directory where Studio stores generated videos & metadata.
+        #[arg(long, env = "LTFX_OUTPUTS_DIR")]
+        outputs_dir: Option<PathBuf>,
+    },
+    /// Run Apple Silicon GPU microbenchmarks for LTX-2.5 INT8-ConvRot GEMM & FlashAttention.
     Bench {
         /// Force portable Metal 3 shader library instead of Metal 4 NAX.
         #[arg(long)]
@@ -33,7 +90,7 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         iters: usize,
     },
-    /// Inspect one or more local `.safetensors` checkpoints (dtypes, `.comfy_quant`, footprint).
+    /// Inspect local `.safetensors` checkpoints (dtypes, `.comfy_quant`, footprint).
     Inspect {
         /// Paths to `.safetensors` files.
         #[arg(required = true)]
@@ -44,16 +101,67 @@ enum Command {
     },
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let models_dir = cli.models_dir.unwrap_or_else(default_models_dir);
+    let registry = ModelRegistry::new(models_dir);
+
     match cli.cmd {
-        Command::Info => cmd_info(),
+        Command::Info => cmd_info(&registry),
+        Command::Download => cmd_download(&registry).await,
+        Command::Generate {
+            prompt,
+            output,
+            height,
+            width,
+            frames,
+            fps,
+            seed,
+            one_stage,
+            no_audio,
+        } => cmd_generate(
+            &registry,
+            &prompt,
+            &output,
+            GenerationConfig {
+                seed,
+                stage1_height: height,
+                stage1_width: width,
+                num_frames: frames,
+                frame_rate: fps,
+                two_stage: !one_stage,
+                enable_audio: !no_audio,
+            },
+        ),
+        Command::Serve {
+            host,
+            port,
+            outputs_dir,
+        } => {
+            let ctx = Arc::new(MetalContext::new()?);
+            let out_dir = outputs_dir.unwrap_or_else(default_outputs_dir);
+            let addr: SocketAddr = format!("{host}:{port}").parse()?;
+            println!("LTFX Video Studio running at http://{addr}");
+            println!(
+                "  GPU     : {} ({})",
+                ctx.device_name(),
+                if ctx.supports_nax() {
+                    "Metal 4 NAX"
+                } else {
+                    "Metal 3 SIMD"
+                }
+            );
+            println!("  Models  : {}", registry.root().display());
+            println!("  Outputs : {}", out_dir.display());
+            server::run_server(ctx, registry, out_dir, addr).await
+        }
         Command::Bench { metal3, iters } => cmd_bench(metal3, iters),
         Command::Inspect { files, json } => cmd_inspect(&files, json),
     }
 }
 
-fn cmd_info() -> Result<()> {
+fn cmd_info(registry: &ModelRegistry) -> Result<()> {
     let ctx = MetalContext::new()?;
     let m3 = MetalContext::new_metal3()?;
 
@@ -85,8 +193,64 @@ fn cmd_info() -> Result<()> {
         ctx.recommended_max_working_set_mib(),
         ctx.recommended_max_working_set_mib() as f64 / 1024.0
     );
+    println!("  Models Directory      : {}", registry.root().display());
+    for m in registry.status() {
+        let status = if m.ready { "READY" } else { "MISSING" };
+        println!(
+            "    [{status:<7}] {:<42} ({:.2} / {:.2} GiB)",
+            m.label,
+            m.actual_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            m.expected_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_download(registry: &ModelRegistry) -> Result<()> {
     println!(
-        "  LTX-2.5 8-bit Budget  : Stage A Gemma4 ~15.4 GiB -> Stage B DiT ~21.5 GiB -> Stage C VAE ~3.1 GiB"
+        "Downloading missing Lightricks/LTX-2.5 8-bit weights into {}...",
+        registry.root().display()
+    );
+    let mut last_pct: HashMap<String, u64> = HashMap::new();
+    registry
+        .download_missing(|id, got, total| {
+            let pct = (got.saturating_mul(100)).checked_div(total).unwrap_or(100);
+            let prev = last_pct.get(id).copied().unwrap_or(999);
+            if pct != prev && (pct % 5 == 0 || pct == 100) {
+                last_pct.insert(id.to_owned(), pct);
+                println!(
+                    "  [{id}] {pct:>3}% ({:.2} / {:.2} GiB)",
+                    got as f64 / (1024.0 * 1024.0 * 1024.0),
+                    total as f64 / (1024.0 * 1024.0 * 1024.0)
+                );
+            }
+        })
+        .await?;
+    println!("All LTX-2.5 8-bit weights are ready.");
+    Ok(())
+}
+
+fn cmd_generate(
+    registry: &ModelRegistry,
+    prompt: &str,
+    output: &Path,
+    cfg: GenerationConfig,
+) -> Result<()> {
+    let ctx = Arc::new(MetalContext::new()?);
+    let pipe = LtxPipeline::new(ctx, registry.clone())?;
+    let meta = pipe.generate(prompt, &cfg, output, |ev| {
+        println!(
+            "[{:>5.1}% | {:>5.1}s | GPU {:>5} MiB] {}",
+            ev.progress_pct, ev.elapsed_secs, ev.gpu_allocated_mib, ev.message
+        );
+    })?;
+    println!(
+        "Saved {} ({}x{}, {} frames, {:.1}s)",
+        output.display(),
+        meta.width,
+        meta.height,
+        meta.num_frames,
+        meta.generation_secs
     );
     Ok(())
 }
@@ -110,7 +274,6 @@ fn cmd_bench(force_metal3: bool, iters: usize) -> Result<()> {
         }
     );
 
-    // 1. LTX-2.5 Video DiT linear layers (M=2048 tokens, 4096->4096 and 4096->16384)
     for &(m, k, n) in &[(2048usize, 4096usize, 4096usize), (2048, 4096, 16384)] {
         let x = ctx.alloc_buffer(m * k * 2)?;
         let y = ctx.alloc_buffer(m * n * 2)?;
@@ -129,13 +292,11 @@ fn cmd_bench(force_metal3: bool, iters: usize) -> Result<()> {
             out_features: n,
         };
 
-        // Warmup
         arena.reset();
         let b = ctx.begin_batch()?;
         ops.linear(&b, &arena, x.as_slice(), &w_i8, y.as_slice(), m)?;
         b.commit_and_wait()?;
 
-        // Timed INT8-ConvRot (including online Block-FWHT)
         let t0 = Instant::now();
         for _ in 0..iters {
             arena.reset();
@@ -148,7 +309,6 @@ fn cmd_bench(force_metal3: bool, iters: usize) -> Result<()> {
         let tflops_i8 = flops / dt_i8 / 1e12;
         let bw_i8 = ((m * k * 2 + n * k + m * n * 2) as f64) / dt_i8 / 1e9;
 
-        // Timed INT8 pre-rotated (Q/K/V reuse path)
         let t0 = Instant::now();
         for _ in 0..iters {
             let b = ctx.begin_batch()?;
@@ -158,7 +318,6 @@ fn cmd_bench(force_metal3: bool, iters: usize) -> Result<()> {
         let dt_i8_pre = t0.elapsed().as_secs_f64() / iters as f64;
         let tflops_i8_pre = flops / dt_i8_pre / 1e12;
 
-        // Timed BF16 dense
         let b = ctx.begin_batch()?;
         ops.linear(&b, &arena, x.as_slice(), &w_bf16, y.as_slice(), m)?;
         b.commit_and_wait()?;
@@ -184,7 +343,6 @@ fn cmd_bench(force_metal3: bool, iters: usize) -> Result<()> {
         );
     }
 
-    // 2. LTX-2.5 Video Self-Attention (H=32, D=128, L=2048 & 4096)
     for &seq in &[2048usize, 4096usize] {
         let heads = 32usize;
         let head_dim = 128usize;

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/metal-runtime", "apps/cli"]
+members = ["crates/core", "crates/metal-runtime", "crates/gemma", "crates/dit", "crates/vae", "crates/pipeline", "apps/cli"]
 resolver = "3"
 
 [workspace.package]
@@ -13,20 +13,35 @@ readme = "README.md"
 
 [workspace.dependencies]
 anyhow = "1.0.105"
+axum = "0.8.9"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+dirs = "6.0.0"
 dispatch2 = "0.3.1"
+futures-util = { version = "0.3.34", default-features = false }
 half = "2.7.1"
+mime_guess = "2.0.5"
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSData", "NSError", "NSRange", "NSString", "NSURL"] }
 objc2-metal = "0.3.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"] }
+rust-embed = "8.14.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "signal", "net", "fs", "io-util"] }
+tokio-stream = { version = "0.1.17", features = ["sync"] }
+tower-http = { version = "0.7.1", features = ["cors", "fs"] }
+uuid = { version = "1.29.3", features = ["v4"] }
 
 # Workspace crates
 ltfx-core = { version = "0.1.0", path = "crates/core" }
+ltfx-dit = { version = "0.1.0", path = "crates/dit" }
+ltfx-gemma = { version = "0.1.0", path = "crates/gemma" }
 ltfx-metal-runtime = { version = "0.1.0", path = "crates/metal-runtime" }
+ltfx-pipeline = { version = "0.1.0", path = "crates/pipeline" }
+ltfx-vae = { version = "0.1.0", path = "crates/vae" }
 
 [profile.release]
 opt-level = 3

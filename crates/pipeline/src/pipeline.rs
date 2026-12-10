@@ -1,0 +1,572 @@
+//! Three-stage memory-isolated LTX-2.5 8-bit Two-Stage Distilled generation pipeline
+//! (`clade:DES-419`).
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+use ltfx_core::{
+    ANCESTRAL_ETA, ANCESTRAL_NOISE_SEED_OFFSET, ANCESTRAL_S_NOISE,
+    ANCESTRAL_STAGE_2_NOISE_SEED_OFFSET, AudioLatentShape, DISTILLED_SIGMA_VALUES,
+    GenerationConfig, STAGE_2_DISTILLED_SIGMA_VALUES, SpatioTemporalScaleFactors, VideoLatentShape,
+    ancestral_euler_step_f32,
+};
+use ltfx_dit::LtxDitModel;
+use ltfx_gemma::GemmaTextEncoder;
+use ltfx_metal_runtime::{MetalContext, MetalOps, VaeMetalOps};
+use ltfx_vae::{AudioVaeVocoder, ConvVideoDecoder, SpatialLatentUpsampler};
+use serde::{Deserialize, Serialize};
+
+use crate::{ModelRegistry, PipelineError, mux_mp4};
+
+/// Real-time structured progress event emitted for CLI logging and Web Studio SSE telemetry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgressEvent {
+    /// Current pipeline stage (`stage_a_gemma`, `stage_b_dit_s1`, `stage_b_upscale`, `stage_b_dit_s2`, `stage_c_decode`, `stage_c_mux`, `done`).
+    pub stage: String,
+    /// Current step index within the stage (1-based when applicable).
+    pub step: usize,
+    /// Total steps within the stage.
+    pub total_steps: usize,
+    /// Overall percentage `[0.0, 100.0]`.
+    pub progress_pct: f32,
+    /// Human-readable status line.
+    pub message: String,
+    /// Current Metal GPU allocated memory in MiB (`MTLDevice::currentAllocatedSize`).
+    pub gpu_allocated_mib: u64,
+    /// Elapsed wall-clock seconds since generation started.
+    pub elapsed_secs: f32,
+}
+
+/// Persisted sidecar metadata for each generated video shown in Studio History Gallery.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerationMetadata {
+    /// Output MP4 filename (e.g. `ltx25_1733812345_seed10.mp4`).
+    pub filename: String,
+    /// Text prompt used for generation.
+    pub prompt: String,
+    /// Random seed.
+    pub seed: u64,
+    /// Final pixel width.
+    pub width: usize,
+    /// Final pixel height.
+    pub height: usize,
+    /// Final pixel frame count.
+    pub num_frames: usize,
+    /// Video frame rate (Hz).
+    pub frame_rate: f32,
+    /// Whether Stage-2 x2 spatial refinement was enabled.
+    pub two_stage: bool,
+    /// Whether synchronized 48 kHz stereo audio was generated.
+    pub enable_audio: bool,
+    /// Total generation wall-clock time in seconds.
+    pub generation_secs: f32,
+    /// Device name (e.g. `Apple M5 Pro`).
+    pub device_name: String,
+    /// Whether Metal 4 NAX acceleration was active.
+    pub metal4_nax: bool,
+    /// Unix timestamp (seconds) when generation completed.
+    pub created_at: u64,
+}
+
+/// Three-stage orchestrator executing Stage A (Gemma 4 12B) -> Drop -> Stage B (22B DiT) -> Drop
+/// -> Stage C (Video/Audio VAE + VideoToolbox MP4 Mux).
+pub struct LtxPipeline {
+    ctx: Arc<MetalContext>,
+    ops: Arc<MetalOps>,
+    vae_ops: Arc<VaeMetalOps>,
+    registry: ModelRegistry,
+}
+
+impl std::fmt::Debug for LtxPipeline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LtxPipeline")
+            .field("device", &self.ctx.device_name())
+            .field("nax", &self.ctx.supports_nax())
+            .field("models_dir", &self.registry.root())
+            .finish()
+    }
+}
+
+impl LtxPipeline {
+    /// Creates a new pipeline bound to `ctx` and `registry`.
+    ///
+    /// # Errors
+    /// Returns [`PipelineError::Metal`] if Metal shader pipelines fail to compile.
+    pub fn new(ctx: Arc<MetalContext>, registry: ModelRegistry) -> Result<Self, PipelineError> {
+        let ops = Arc::new(MetalOps::new(ctx.clone())?);
+        let vae_ops = Arc::new(VaeMetalOps::new(ctx.clone())?);
+        Ok(Self {
+            ctx,
+            ops,
+            vae_ops,
+            registry,
+        })
+    }
+
+    /// Underlying [`MetalContext`].
+    #[must_use]
+    pub fn ctx(&self) -> &Arc<MetalContext> {
+        &self.ctx
+    }
+
+    /// Model registry.
+    #[must_use]
+    pub const fn registry(&self) -> &ModelRegistry {
+        &self.registry
+    }
+
+    /// Executes full end-to-end joint audio-video generation, writing `output_mp4` and
+    /// returning [`GenerationMetadata`].
+    ///
+    /// # Errors
+    /// Returns [`PipelineError`] if weights are missing or any stage fails.
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    pub fn generate<F>(
+        &self,
+        prompt: &str,
+        cfg: &GenerationConfig,
+        output_mp4: &Path,
+        mut on_progress: F,
+    ) -> Result<GenerationMetadata, PipelineError>
+    where
+        F: FnMut(ProgressEvent),
+    {
+        let t_start = Instant::now();
+        let emit = |cb: &mut F, stage: &str, step: usize, total: usize, pct: f32, msg: String| {
+            cb(ProgressEvent {
+                stage: stage.to_owned(),
+                step,
+                total_steps: total,
+                progress_pct: pct,
+                message: msg,
+                gpu_allocated_mib: (self.ctx.current_allocated_bytes() as u64) / (1024 * 1024),
+                elapsed_secs: t_start.elapsed().as_secs_f32(),
+            });
+        };
+
+        let paths = self
+            .registry
+            .ensure_ready(cfg.two_stage, cfg.enable_audio)?;
+        let scale = SpatioTemporalScaleFactors::default();
+        let v_shape_s1 = VideoLatentShape::from_pixel_shape(
+            1,
+            cfg.num_frames,
+            cfg.stage1_height,
+            cfg.stage1_width,
+            scale,
+        )?;
+        let a_shape = if cfg.enable_audio {
+            Some(AudioLatentShape::from_duration(1, cfg.duration_secs())?)
+        } else {
+            None
+        };
+
+        // --------------------------------------------------------------------
+        // Stage A: Gemma 4 12B Text Encoder (~15.4 GiB Residency -> Drop)
+        // --------------------------------------------------------------------
+        emit(
+            &mut on_progress,
+            "stage_a_gemma",
+            0,
+            1,
+            2.0,
+            "Loading Gemma 4 12B INT8-ConvRot text encoder...".to_owned(),
+        );
+        let encoded_prompt = {
+            let gemma = GemmaTextEncoder::load(self.ctx.clone(), self.ops.clone(), &paths.gemma)?;
+            emit(
+                &mut on_progress,
+                "stage_a_gemma",
+                1,
+                1,
+                8.0,
+                format!(
+                    "Encoding prompt on {} ({:.1} GiB resident)...",
+                    self.ctx.device_name(),
+                    gemma.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
+                ),
+            );
+            gemma.encode_prompt(prompt)?
+        };
+        // `gemma` is now dropped, freeing ~15.4 GiB before loading the 22B DiT!
+
+        // --------------------------------------------------------------------
+        // Stage B: 22B Dual-Stream DiT (~21.5 GiB Residency -> Drop)
+        // --------------------------------------------------------------------
+        emit(
+            &mut on_progress,
+            "stage_b_dit_s1",
+            0,
+            8,
+            15.0,
+            "Loading LTX-2.5 22B Distilled INT8-ConvRot DiT...".to_owned(),
+        );
+
+        let (final_v_lat_cthw, final_v_shape, final_a_lat_tc) = {
+            let dit = LtxDitModel::load(self.ctx.clone(), self.ops.clone(), &paths.dit)?;
+            let (v_ctx, a_ctx) = dit.prepare_text_contexts(
+                &encoded_prompt.video_features,
+                &encoded_prompt.audio_features,
+                &encoded_prompt.attention_mask,
+            )?;
+
+            // Initialize Stage-1 Gaussian noise.
+            let mut rng = GaussianRng::new(cfg.seed);
+            let mut v_lat = rng.randn_vec(v_shape_s1.num_tokens() * 128);
+            let mut a_lat = a_shape.map(|s| rng.randn_vec(s.num_tokens() * s.dit_channels()));
+
+            let mut s1_noise_rng =
+                GaussianRng::new(cfg.seed.wrapping_add(ANCESTRAL_NOISE_SEED_OFFSET));
+            let s1_steps = DISTILLED_SIGMA_VALUES.len() - 1;
+            let mut v_next = vec![0.0_f32; v_lat.len()];
+            let mut a_next = a_lat.as_ref().map(|a| vec![0.0_f32; a.len()]);
+
+            for step in 0..s1_steps {
+                let sigma = DISTILLED_SIGMA_VALUES[step];
+                let sigma_next = DISTILLED_SIGMA_VALUES[step + 1];
+                let pct = 18.0
+                    + (step as f32 / s1_steps as f32) * (if cfg.two_stage { 42.0 } else { 62.0 });
+                emit(
+                    &mut on_progress,
+                    "stage_b_dit_s1",
+                    step + 1,
+                    s1_steps,
+                    pct,
+                    format!(
+                        "Stage 1 denoising step {}/{s1_steps} (sigma={sigma:.4})",
+                        step + 1
+                    ),
+                );
+
+                let out = dit.forward_step(
+                    &v_lat,
+                    v_shape_s1,
+                    a_lat.as_deref(),
+                    a_shape,
+                    &v_ctx,
+                    if cfg.enable_audio { Some(&a_ctx) } else { None },
+                    encoded_prompt.seq_len,
+                    f64::from(sigma),
+                    f64::from(cfg.frame_rate),
+                )?;
+
+                let v_eps = s1_noise_rng.randn_vec(v_lat.len());
+                ancestral_euler_step_f32(
+                    &v_lat,
+                    &out.video_velocity,
+                    &v_eps,
+                    sigma,
+                    sigma_next,
+                    ANCESTRAL_ETA,
+                    ANCESTRAL_S_NOISE,
+                    &mut v_next,
+                )?;
+                std::mem::swap(&mut v_lat, &mut v_next);
+
+                if let (Some(a_cur), Some(a_vel), Some(a_dst)) = (
+                    a_lat.as_mut(),
+                    out.audio_velocity.as_deref(),
+                    a_next.as_mut(),
+                ) {
+                    let a_eps = s1_noise_rng.randn_vec(a_cur.len());
+                    ancestral_euler_step_f32(
+                        a_cur,
+                        a_vel,
+                        &a_eps,
+                        sigma,
+                        sigma_next,
+                        ANCESTRAL_ETA,
+                        ANCESTRAL_S_NOISE,
+                        a_dst,
+                    )?;
+                    std::mem::swap(a_cur, a_dst);
+                }
+            }
+
+            let v_cthw_s1 = tokens_to_cthw(&v_lat, v_shape_s1);
+
+            if cfg.two_stage {
+                emit(
+                    &mut on_progress,
+                    "stage_b_upscale",
+                    1,
+                    1,
+                    62.0,
+                    "Running x2 Spatial Latent Upscaler...".to_owned(),
+                );
+                let (up_cthw, v_shape_s2) = {
+                    let upsampler = SpatialLatentUpsampler::load(
+                        self.ctx.clone(),
+                        self.vae_ops.clone(),
+                        &paths.spatial_upscaler,
+                    )?;
+                    upsampler.upsample(&v_cthw_s1, v_shape_s1)?
+                };
+
+                // Re-noise upscaled latent to STAGE_2_DISTILLED_SIGMA_VALUES[0]
+                let mut s2_rng =
+                    GaussianRng::new(cfg.seed.wrapping_add(ANCESTRAL_STAGE_2_NOISE_SEED_OFFSET));
+                let s2_init_sigma = STAGE_2_DISTILLED_SIGMA_VALUES[0];
+                let clean_tokens = cthw_to_tokens(&up_cthw, v_shape_s2);
+                let init_eps = s2_rng.randn_vec(clean_tokens.len());
+                let mut v_s2: Vec<f32> = clean_tokens
+                    .iter()
+                    .zip(init_eps.iter())
+                    .map(|(&c, &e)| (1.0 - s2_init_sigma) * c + s2_init_sigma * e)
+                    .collect();
+                let mut v_s2_next = vec![0.0_f32; v_s2.len()];
+                let s2_steps = STAGE_2_DISTILLED_SIGMA_VALUES.len() - 1;
+
+                for step in 0..s2_steps {
+                    let sigma = STAGE_2_DISTILLED_SIGMA_VALUES[step];
+                    let sigma_next = STAGE_2_DISTILLED_SIGMA_VALUES[step + 1];
+                    let pct = 64.0 + (step as f32 / s2_steps as f32) * 18.0;
+                    emit(
+                        &mut on_progress,
+                        "stage_b_dit_s2",
+                        step + 1,
+                        s2_steps,
+                        pct,
+                        format!(
+                            "Stage 2 high-res refinement step {}/{s2_steps} (sigma={sigma:.4})",
+                            step + 1
+                        ),
+                    );
+                    let out = dit.forward_step(
+                        &v_s2,
+                        v_shape_s2,
+                        None,
+                        None,
+                        &v_ctx,
+                        None,
+                        encoded_prompt.seq_len,
+                        f64::from(sigma),
+                        f64::from(cfg.frame_rate),
+                    )?;
+                    let eps = s2_rng.randn_vec(v_s2.len());
+                    ancestral_euler_step_f32(
+                        &v_s2,
+                        &out.video_velocity,
+                        &eps,
+                        sigma,
+                        sigma_next,
+                        ANCESTRAL_ETA,
+                        ANCESTRAL_S_NOISE,
+                        &mut v_s2_next,
+                    )?;
+                    std::mem::swap(&mut v_s2, &mut v_s2_next);
+                }
+                (tokens_to_cthw(&v_s2, v_shape_s2), v_shape_s2, a_lat)
+            } else {
+                (v_cthw_s1, v_shape_s1, a_lat)
+            }
+        };
+        // `dit` is now dropped, freeing ~21.5 GiB before VAE decoding!
+
+        // --------------------------------------------------------------------
+        // Stage C: Video VAE Decode + Audio VAE/BigVGAN v2 + VideoToolbox MP4
+        // --------------------------------------------------------------------
+        emit(
+            &mut on_progress,
+            "stage_c_decode",
+            1,
+            2,
+            84.0,
+            "Decoding video latents on Metal GPU (ConvVideoDecoder)...".to_owned(),
+        );
+        let decoded_frames = {
+            let vae =
+                ConvVideoDecoder::load(self.ctx.clone(), self.vae_ops.clone(), &paths.video_vae)?;
+            vae.decode(&final_v_lat_cthw, final_v_shape)?
+        };
+
+        let decoded_audio = if let (Some(a_lat), Some(ashape)) =
+            (final_a_lat_tc.as_deref(), a_shape)
+        {
+            emit(
+                &mut on_progress,
+                "stage_c_decode",
+                2,
+                2,
+                92.0,
+                "Decoding stereo 48 kHz audio (AudioVAE + BigVGAN v2)...".to_owned(),
+            );
+            let avae =
+                AudioVaeVocoder::load(self.ctx.clone(), self.vae_ops.clone(), &paths.audio_vae)?;
+            Some(avae.decode(a_lat, ashape)?)
+        } else {
+            None
+        };
+
+        emit(
+            &mut on_progress,
+            "stage_c_mux",
+            1,
+            1,
+            96.0,
+            "Encoding MP4 via Apple Silicon VideoToolbox...".to_owned(),
+        );
+        if let Some(parent) = output_mp4.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        mux_mp4(
+            output_mp4,
+            &decoded_frames,
+            decoded_audio.as_ref(),
+            cfg.frame_rate,
+        )?;
+
+        let created_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let filename = output_mp4
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output.mp4")
+            .to_owned();
+
+        let meta = GenerationMetadata {
+            filename,
+            prompt: prompt.to_owned(),
+            seed: cfg.seed,
+            width: decoded_frames.width,
+            height: decoded_frames.height,
+            num_frames: decoded_frames.num_frames,
+            frame_rate: cfg.frame_rate,
+            two_stage: cfg.two_stage,
+            enable_audio: cfg.enable_audio,
+            generation_secs: t_start.elapsed().as_secs_f32(),
+            device_name: self.ctx.device_name(),
+            metal4_nax: self.ctx.supports_nax(),
+            created_at,
+        };
+
+        let meta_path = sidecar_meta_path(output_mp4);
+        if let Ok(json) = serde_json::to_string_pretty(&meta) {
+            let _ = fs::write(meta_path, json);
+        }
+
+        emit(
+            &mut on_progress,
+            "done",
+            1,
+            1,
+            100.0,
+            format!(
+                "Done in {:.1}s ({}x{}, {} frames)",
+                meta.generation_secs, meta.width, meta.height, meta.num_frames
+            ),
+        );
+
+        Ok(meta)
+    }
+}
+
+/// Computes the `.json` sidecar metadata path next to an MP4 file.
+#[must_use]
+pub fn sidecar_meta_path(mp4_path: &Path) -> PathBuf {
+    mp4_path.with_extension("json")
+}
+
+/// Permutes token-major `[T*H*W, C]` -> channel-first `[C, T, H, W]`.
+fn tokens_to_cthw(tokens: &[f32], shape: VideoLatentShape) -> Vec<f32> {
+    let n_tok = shape.num_tokens();
+    let c = shape.channels;
+    let mut out = vec![0.0_f32; n_tok * c];
+    for tok in 0..n_tok {
+        for ci in 0..c {
+            out[ci * n_tok + tok] = tokens[tok * c + ci];
+        }
+    }
+    out
+}
+
+/// Permutes channel-first `[C, T, H, W]` -> token-major `[T*H*W, C]`.
+fn cthw_to_tokens(cthw: &[f32], shape: VideoLatentShape) -> Vec<f32> {
+    let n_tok = shape.num_tokens();
+    let c = shape.channels;
+    let mut out = vec![0.0_f32; n_tok * c];
+    for tok in 0..n_tok {
+        for ci in 0..c {
+            out[tok * c + ci] = cthw[ci * n_tok + tok];
+        }
+    }
+    out
+}
+
+/// Deterministic Box-Muller Gaussian PRNG (`SplitMix64` core).
+struct GaussianRng {
+    state: u64,
+}
+
+impl GaussianRng {
+    const fn new(seed: u64) -> Self {
+        Self {
+            state: seed ^ 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn next_uniform_open01(&mut self) -> f64 {
+        let bits = self.next_u64() >> 11;
+        ((bits as f64) + 0.5) / ((1u64 << 53) as f64)
+    }
+
+    fn randn_vec(&mut self, len: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let u1 = self.next_uniform_open01().max(1e-15);
+            let u2 = self.next_uniform_open01();
+            let r = (-2.0 * u1.ln()).sqrt();
+            let theta = 2.0 * std::f64::consts::PI * u2;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                out.push((r * theta.cos()) as f32);
+                if out.len() < len {
+                    out.push((r * theta.sin()) as f32);
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_cthw_roundtrip_and_gaussian_stats() {
+        let shape = VideoLatentShape {
+            batch: 1,
+            channels: 4,
+            frames: 2,
+            height: 3,
+            width: 5,
+        };
+        let mut rng = GaussianRng::new(12345);
+        let v = rng.randn_vec(shape.num_tokens() * shape.channels);
+        let cthw = tokens_to_cthw(&v, shape);
+        let back = cthw_to_tokens(&cthw, shape);
+        assert_eq!(v, back);
+
+        let samples = rng.randn_vec(10_000);
+        let mean: f32 = samples.iter().sum::<f32>() / 10_000.0;
+        let var: f32 = samples.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / 10_000.0;
+        assert!(mean.abs() < 0.05);
+        assert!((var - 1.0).abs() < 0.08);
+    }
+}

@@ -1,6 +1,6 @@
 [package]
 name = "ltfx"
-description = "CLI for ltfx-rs: Apple Metal 3/4 NAX LTX-2.5 8-bit joint audio-video generation engine."
+description = "CLI and embedded Web Studio for ltfx-rs: Apple Metal 3/4 NAX LTX-2.5 8-bit joint audio-video generation engine."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,11 +15,20 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
 clap.workspace = true
 half.workspace = true
 ltfx-core.workspace = true
 ltfx-metal-runtime.workspace = true
+ltfx-pipeline.workspace = true
+mime_guess.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tower-http.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

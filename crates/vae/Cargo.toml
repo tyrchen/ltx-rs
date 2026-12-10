@@ -1,0 +1,23 @@
+[package]
+name = "ltfx-vae"
+description = "Pure-Metal FP32 LTX-2.5 ConvVideoDecoder, Spatial LatentUpsampler x2, 2D Causal AudioVaeDecoder, and BigVGAN v2 48 kHz stereo Vocoder."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+ltfx-core.workspace = true
+ltfx-metal-runtime.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

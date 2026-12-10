@@ -32,10 +32,17 @@ pub struct MetalOps {
     gelu_approx_bf16: Pso,
     silu_bf16: Pso,
     swiglu_bf16: Pso,
+    geglu_bf16: Pso,
+    embed_lookup_bf16: Pso,
+    add_scaled_bf16: Pso,
+    scale_bf16: Pso,
+    apply_attn_gate_bf16: Pso,
+    scatter_layer_rms_bf16: Pso,
     cast_bf16_to_f32: Pso,
     cast_f32_to_bf16: Pso,
     ancestral_euler_step_f32: Pso,
     apply_split_rope_bf16: Pso,
+    apply_shared_rope_bf16: Pso,
     flash_sdpa_bf16_m3: Pso,
     flash_sdpa_bf16_nax: Option<Pso>,
 }
@@ -89,10 +96,17 @@ impl MetalOps {
             gelu_approx_bf16: ctx.pipeline("gelu_approx_bf16")?,
             silu_bf16: ctx.pipeline("silu_bf16")?,
             swiglu_bf16: ctx.pipeline("swiglu_bf16")?,
+            geglu_bf16: ctx.pipeline("geglu_bf16")?,
+            embed_lookup_bf16: ctx.pipeline("embed_lookup_bf16")?,
+            add_scaled_bf16: ctx.pipeline("add_scaled_bf16")?,
+            scale_bf16: ctx.pipeline("scale_bf16")?,
+            apply_attn_gate_bf16: ctx.pipeline("apply_attn_gate_bf16")?,
+            scatter_layer_rms_bf16: ctx.pipeline("scatter_layer_rms_bf16")?,
             cast_bf16_to_f32: ctx.pipeline("cast_bf16_to_f32")?,
             cast_f32_to_bf16: ctx.pipeline("cast_f32_to_bf16")?,
             ancestral_euler_step_f32: ctx.pipeline("ancestral_euler_step_f32")?,
             apply_split_rope_bf16: ctx.pipeline("apply_split_rope_bf16")?,
+            apply_shared_rope_bf16: ctx.pipeline("apply_shared_rope_bf16")?,
             flash_sdpa_bf16_m3: ctx.pipeline("flash_sdpa_bf16_m3")?,
             flash_sdpa_bf16_nax: if use_nax {
                 Some(ctx.pipeline("flash_sdpa_bf16_nax")?)
@@ -525,6 +539,201 @@ impl MetalOps {
         Ok(())
     }
 
+    /// Fused GeGLU (`gelu_approx(gate) * up`) over `n` BF16 elements (Gemma 4 MLP).
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if bounds are invalid.
+    pub fn geglu(
+        &self,
+        batch: &CommandBatch,
+        gate: BufferSlice<'_>,
+        up: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        n: usize,
+    ) -> Result<(), MetalError> {
+        check_bf16_bounds("geglu.gate", gate, 1, n)?;
+        check_bf16_bounds("geglu.up", up, 1, n)?;
+        check_bf16_bounds("geglu.out", out, 1, n)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("geglu.n", n)?;
+        batch.set_pipeline(&self.geglu_bf16);
+        batch.set_slice(0, gate);
+        batch.set_slice(1, up);
+        batch.set_slice(2, out);
+        batch.set_bytes(3, &n_u);
+        batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
+        Ok(())
+    }
+
+    /// Embedding table lookup with scaling (`out[t, d] = table[ids[t], d] * scale`).
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if bounds are invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed_lookup(
+        &self,
+        batch: &CommandBatch,
+        token_ids: BufferSlice<'_>,
+        table: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        seq_len: usize,
+        dim: usize,
+        vocab_size: usize,
+        scale: f32,
+    ) -> Result<(), MetalError> {
+        check_f32_bounds("embed_lookup.ids", token_ids, 1, seq_len)?;
+        check_bf16_bounds("embed_lookup.table", table, vocab_size, dim)?;
+        check_bf16_bounds("embed_lookup.out", out, seq_len, dim)?;
+        if seq_len == 0 || dim == 0 {
+            return Ok(());
+        }
+        let l_u = to_u32("embed_lookup.seq_len", seq_len)?;
+        let d_u = to_u32("embed_lookup.dim", dim)?;
+        let v_u = to_u32("embed_lookup.vocab", vocab_size)?;
+        batch.set_pipeline(&self.embed_lookup_bf16);
+        batch.set_slice(0, token_ids);
+        batch.set_slice(1, table);
+        batch.set_slice(2, out);
+        batch.set_bytes(3, &l_u);
+        batch.set_bytes(4, &d_u);
+        batch.set_bytes(5, &v_u);
+        batch.set_bytes(6, &scale);
+        batch.dispatch_threads((dim, seq_len, 1), (dim.min(256), 1, 1));
+        Ok(())
+    }
+
+    /// Vector add with scalar multiplier: `out = a + scalar * b`. Safe in-place.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if bounds are invalid.
+    pub fn add_scaled(
+        &self,
+        batch: &CommandBatch,
+        a: BufferSlice<'_>,
+        b: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        n: usize,
+        scalar: f32,
+    ) -> Result<(), MetalError> {
+        check_bf16_bounds("add_scaled.a", a, 1, n)?;
+        check_bf16_bounds("add_scaled.b", b, 1, n)?;
+        check_bf16_bounds("add_scaled.out", out, 1, n)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("add_scaled.n", n)?;
+        batch.set_pipeline(&self.add_scaled_bf16);
+        batch.set_slice(0, a);
+        batch.set_slice(1, b);
+        batch.set_slice(2, out);
+        batch.set_bytes(3, &n_u);
+        batch.set_bytes(4, &scalar);
+        batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
+        Ok(())
+    }
+
+    /// Scalar multiply: `out = x * scalar`. Safe in-place.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if bounds are invalid.
+    pub fn scale(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        n: usize,
+        scalar: f32,
+    ) -> Result<(), MetalError> {
+        check_bf16_bounds("scale.x", x, 1, n)?;
+        check_bf16_bounds("scale.out", out, 1, n)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("scale.n", n)?;
+        batch.set_pipeline(&self.scale_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, out);
+        batch.set_bytes(2, &n_u);
+        batch.set_bytes(3, &scalar);
+        batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
+        Ok(())
+    }
+
+    /// LTX-2.5 Gated Attention: `x[l, h, d] *= 2.0 * sigmoid(gate_logits[l, h])` in-place.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if bounds are invalid.
+    pub fn apply_attn_gate(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        gate_logits: BufferSlice<'_>,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<(), MetalError> {
+        check_bf16_bounds("attn_gate.x", x, seq_len, num_heads * head_dim)?;
+        check_bf16_bounds("attn_gate.logits", gate_logits, seq_len, num_heads)?;
+        if seq_len == 0 || num_heads == 0 || head_dim == 0 {
+            return Ok(());
+        }
+        let l_u = to_u32("attn_gate.l", seq_len)?;
+        let h_u = to_u32("attn_gate.h", num_heads)?;
+        let d_u = to_u32("attn_gate.d", head_dim)?;
+        batch.set_pipeline(&self.apply_attn_gate_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, gate_logits);
+        batch.set_bytes(2, &l_u);
+        batch.set_bytes(3, &h_u);
+        batch.set_bytes(4, &d_u);
+        batch.dispatch_threads(
+            (head_dim, num_heads, seq_len),
+            (head_dim.min(64), num_heads.min(4), 1),
+        );
+        Ok(())
+    }
+
+    /// FeatureExtractorV2 scatter: RMSNorms `x[seq_len, dim]` per token, zeros masked rows, and
+    /// writes into `out[seq_len, dim * num_layers]` at `(t, d * num_layers + layer_idx)`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if bounds are invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scatter_layer_rms(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        mask: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        seq_len: usize,
+        dim: usize,
+        num_layers: usize,
+        layer_idx: usize,
+        eps: f32,
+    ) -> Result<(), MetalError> {
+        check_bf16_bounds("scatter_rms.x", x, seq_len, dim)?;
+        check_f32_bounds("scatter_rms.mask", mask, 1, seq_len)?;
+        check_bf16_bounds("scatter_rms.out", out, seq_len, dim * num_layers)?;
+        if seq_len == 0 || dim == 0 {
+            return Ok(());
+        }
+        let d_u = to_u32("scatter_rms.dim", dim)?;
+        let nl_u = to_u32("scatter_rms.num_layers", num_layers)?;
+        let li_u = to_u32("scatter_rms.layer_idx", layer_idx)?;
+        batch.set_pipeline(&self.scatter_layer_rms_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, mask);
+        batch.set_slice(2, out);
+        batch.set_bytes(3, &d_u);
+        batch.set_bytes(4, &nl_u);
+        batch.set_bytes(5, &li_u);
+        batch.set_bytes(6, &eps);
+        batch.dispatch_threadgroups((seq_len, 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
     /// Casts `n` BF16 elements to FP32.
     ///
     /// # Errors
@@ -657,6 +866,52 @@ impl MetalOps {
         Ok(())
     }
 
+    /// Applies broadcast-across-heads Split-RoPE (Gemma 4) in-place to `x[seq_len, num_heads, head_dim]`.
+    /// `cos_table` / `sin_table` have shape `[seq_len, head_dim / 2]` (FP32).
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if `head_dim` is odd or bounds are invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_shared_rope(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        cos_table: BufferSlice<'_>,
+        sin_table: BufferSlice<'_>,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<(), MetalError> {
+        if head_dim == 0 || !head_dim.is_multiple_of(2) {
+            return Err(MetalError::Shape(format!(
+                "apply_shared_rope: head_dim ({head_dim}) must be non-zero even"
+            )));
+        }
+        let half_d = head_dim / 2;
+        check_bf16_bounds("shared_rope.x", x, seq_len, num_heads * head_dim)?;
+        check_f32_bounds("shared_rope.cos", cos_table, seq_len, half_d)?;
+        check_f32_bounds("shared_rope.sin", sin_table, seq_len, half_d)?;
+        if seq_len == 0 || num_heads == 0 {
+            return Ok(());
+        }
+        let l_u = to_u32("shared_rope.seq_len", seq_len)?;
+        let h_u = to_u32("shared_rope.num_heads", num_heads)?;
+        let d_u = to_u32("shared_rope.head_dim", head_dim)?;
+
+        batch.set_pipeline(&self.apply_shared_rope_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, cos_table);
+        batch.set_slice(2, sin_table);
+        batch.set_bytes(3, &l_u);
+        batch.set_bytes(4, &h_u);
+        batch.set_bytes(5, &d_u);
+        batch.dispatch_threads(
+            (half_d, num_heads, seq_len),
+            (half_d.min(64), num_heads.min(4), 1),
+        );
+        Ok(())
+    }
+
     /// Tiled Online-Softmax FlashAttention supporting Self-Attention (`l_q == l_k`),
     /// Cross-Attention (`l_q != l_k`), GQA/MHA (`num_heads % num_kv_heads == 0`), and
     /// optional causal masking. Automatically dispatches Metal 4 NAX when available.
@@ -679,14 +934,52 @@ impl MetalOps {
         scale: f32,
         is_causal: bool,
     ) -> Result<(), MetalError> {
+        self.flash_sdpa_windowed(
+            batch,
+            q,
+            k,
+            v,
+            out,
+            l_q,
+            l_k,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            scale,
+            is_causal,
+            0,
+        )
+    }
+
+    /// FlashAttention with optional `sliding_window` (0 disables windowing) and `head_dim <= 512`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions or buffer bounds are invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_sdpa_windowed(
+        &self,
+        batch: &CommandBatch,
+        q: BufferSlice<'_>,
+        k: BufferSlice<'_>,
+        v: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        l_q: usize,
+        l_k: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+        is_causal: bool,
+        sliding_window: usize,
+    ) -> Result<(), MetalError> {
         if num_kv_heads == 0 || !num_heads.is_multiple_of(num_kv_heads) {
             return Err(MetalError::Shape(format!(
                 "flash_sdpa: num_heads ({num_heads}) not divisible by num_kv_heads ({num_kv_heads})"
             )));
         }
-        if head_dim == 0 || head_dim > 256 {
+        if head_dim == 0 || head_dim > 512 {
             return Err(MetalError::Shape(format!(
-                "flash_sdpa: unsupported head_dim {head_dim} (expected 1..=256)"
+                "flash_sdpa: unsupported head_dim {head_dim} (expected 1..=512)"
             )));
         }
         check_bf16_bounds("flash_sdpa.q", q, l_q, num_heads * head_dim)?;
@@ -703,8 +996,10 @@ impl MetalOps {
         let hkv_u = to_u32("flash_sdpa.num_kv_heads", num_kv_heads)?;
         let d_u = to_u32("flash_sdpa.head_dim", head_dim)?;
         let causal_u = u32::from(is_causal);
+        let win_u = to_u32("flash_sdpa.sliding_window", sliding_window)?;
 
-        if (head_dim == 64 || head_dim == 128)
+        if sliding_window == 0
+            && (head_dim == 64 || head_dim == 128)
             && l_q >= 8
             && let Some(pso) = &self.flash_sdpa_bf16_nax
         {
@@ -734,6 +1029,7 @@ impl MetalOps {
             batch.set_bytes(8, &d_u);
             batch.set_bytes(9, &scale);
             batch.set_bytes(10, &causal_u);
+            batch.set_bytes(11, &win_u);
             batch.dispatch_threadgroups((num_heads, l_q, 1), (32, 1, 1));
         }
         Ok(())

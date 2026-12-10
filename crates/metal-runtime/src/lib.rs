@@ -6,6 +6,7 @@ pub mod context;
 pub mod error;
 pub mod loader;
 pub mod ops;
+pub mod vae_ops;
 
 pub use context::{
     BufferSlice, CommandBatch, MetalBuffer, MetalContext, MetalResidencySet, PodElement,
@@ -16,6 +17,7 @@ pub use loader::{
     CheckpointSummary, ComfyQuantConfig, LinearWeight, SafetensorsReader, TensorInfo,
 };
 pub use ops::MetalOps;
+pub use vae_ops::VaeMetalOps;
 
 /// Always-embedded portable Metal 3.1/3.2 AOT shader library.
 pub(crate) const EMBEDDED_METALLIB_METAL3: &[u8] =

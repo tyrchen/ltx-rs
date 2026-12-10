@@ -44,9 +44,39 @@ kernel void apply_split_rope_bf16(
     x[x_base + k + half_d] = bfloat(fma(x1, c,  x0 * s));
 }
 
-/// Portable Metal 3 Online-Softmax FlashAttention (`L_q != L_k`, GQA/MHA, optional causal mask).
-/// Each simdgroup handles one `(head, q_pos)` pair with register-resident Q & O (`head_dim <= 256`),
-/// streaming K/V without ever materializing an `L_q x L_k` score matrix (`O(L)` memory).
+/// Applies broadcast-across-heads Split-RoPE (Gemma 4 default & proportional RoPE) in-place
+/// to `x[L, H, D]` (BF16). `cos_table` / `sin_table` have shape `[L, D/2]` (FP32).
+/// Grid: `(D/2, H, L)`.
+kernel void apply_shared_rope_bf16(
+    device bfloat* x [[buffer(0)]],
+    device const float* cos_table [[buffer(1)]],
+    device const float* sin_table [[buffer(2)]],
+    constant uint& seq_len [[buffer(3)]],
+    constant uint& num_heads [[buffer(4)]],
+    constant uint& head_dim [[buffer(5)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint half_d = head_dim >> 1;
+    uint k = gid.x;
+    uint h = gid.y;
+    uint l = gid.z;
+    if (k >= half_d || h >= num_heads || l >= seq_len) return;
+
+    ulong x_base = ((ulong)l * (ulong)num_heads + (ulong)h) * (ulong)head_dim;
+    ulong f_idx = (ulong)l * (ulong)half_d + (ulong)k;
+
+    float x0 = float(x[x_base + k]);
+    float x1 = float(x[x_base + k + half_d]);
+    float c = cos_table[f_idx];
+    float s = sin_table[f_idx];
+
+    x[x_base + k]          = bfloat(fma(x0, c, -x1 * s));
+    x[x_base + k + half_d] = bfloat(fma(x1, c,  x0 * s));
+}
+
+/// Portable Metal 3 Online-Softmax FlashAttention (`L_q != L_k`, GQA/MHA, optional causal mask
+/// and optional sliding window). Supports `head_dim <= 512` (covers Gemma 4 `global_head_dim=512`
+/// and `head_dim=256` as well as LTX-2.5 `128`/`64`).
 /// Grid: `(H_q, L_q, 1)` threadgroups, Threadgroup: `(32, 1, 1)`.
 kernel void flash_sdpa_bf16_m3(
     device const bfloat* q [[buffer(0)]],
@@ -60,6 +90,7 @@ kernel void flash_sdpa_bf16_m3(
     constant uint& head_dim [[buffer(8)]],
     constant float& scale [[buffer(9)]],
     constant uint& is_causal [[buffer(10)]],
+    constant uint& sliding_window [[buffer(11)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
@@ -69,13 +100,16 @@ kernel void flash_sdpa_bf16_m3(
 
     uint kv_head = head / (num_heads / num_kv_heads);
     uint k_limit = (is_causal != 0) ? min(l_k, q_pos + 1) : l_k;
+    uint k_start = (is_causal != 0 && sliding_window > 0 && q_pos + 1 > sliding_window)
+        ? (q_pos + 1 - sliding_window)
+        : 0u;
     uint q_stride = num_heads * head_dim;
     uint kv_stride = num_kv_heads * head_dim;
 
     device const bfloat* q_ptr = q + (ulong)q_pos * (ulong)q_stride + (ulong)head * (ulong)head_dim;
 
-    float q_reg[8];
-    float acc[8];
+    float q_reg[16];
+    float acc[16];
     uint n_iters = (head_dim + 31) / 32;
     for (uint j = 0; j < n_iters; ++j) {
         uint d = j * 32 + lane;
@@ -86,7 +120,7 @@ kernel void flash_sdpa_bf16_m3(
     float running_max = -INFINITY;
     float running_sum = 0.0f;
 
-    for (uint k_pos = 0; k_pos < k_limit; ++k_pos) {
+    for (uint k_pos = k_start; k_pos < k_limit; ++k_pos) {
         ulong kv_off = (ulong)k_pos * (ulong)kv_stride + (ulong)kv_head * (ulong)head_dim;
         device const bfloat* k_ptr = k + kv_off;
         float dot_val = 0.0f;
@@ -98,7 +132,7 @@ kernel void flash_sdpa_bf16_m3(
         }
         float score = simd_sum(dot_val) * scale;
         float new_max = max(running_max, score);
-        float alpha = (k_pos == 0) ? 0.0f : exp(running_max - new_max);
+        float alpha = (k_pos == k_start) ? 0.0f : exp(running_max - new_max);
         float w = exp(score - new_max);
         running_sum = fma(running_sum, alpha, w);
         running_max = new_max;

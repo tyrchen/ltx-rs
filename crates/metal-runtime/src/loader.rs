@@ -486,7 +486,15 @@ impl SafetensorsReader {
         }
     }
 
-    fn load_bf16_tensor(&self, ctx: &MetalContext, name: &str) -> Result<MetalBuffer, MetalError> {
+    /// Loads a BF16 tensor (auto-converting F32 to BF16 if needed) into a [`MetalBuffer`].
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] if missing or incompatible dtype.
+    pub fn load_bf16_tensor(
+        &self,
+        ctx: &MetalContext,
+        name: &str,
+    ) -> Result<MetalBuffer, MetalError> {
         let info = self
             .tensors
             .get(name)
@@ -507,6 +515,61 @@ impl SafetensorsReader {
                 "cannot convert tensor '{name}' dtype '{other}' to BF16"
             ))),
         }
+    }
+
+    /// Loads an FP32 `Vec<f32>` from a tensor (auto-converting BF16 to F32 if needed).
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] if missing or incompatible dtype.
+    pub fn read_f32_vec(&self, name: &str) -> Result<Vec<f32>, MetalError> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
+        let raw = self.read_raw_bytes(name)?;
+        match info.dtype.as_str() {
+            "F32" => Ok(raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect()),
+            "BF16" => Ok(raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| bf16::from_bits(u16::from_le_bytes(c)).to_f32())
+                .collect()),
+            other => Err(MetalError::Safetensors(format!(
+                "cannot convert tensor '{name}' dtype '{other}' to F32"
+            ))),
+        }
+    }
+
+    /// Loads an FP32 [`MetalBuffer`] from a tensor (auto-converting BF16 to F32 if needed).
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] if missing or incompatible dtype.
+    pub fn load_f32_tensor(
+        &self,
+        ctx: &MetalContext,
+        name: &str,
+    ) -> Result<MetalBuffer, MetalError> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
+        if info.dtype == "F32" {
+            return Ok(self.load_buffer_raw(ctx, name)?.0);
+        }
+        let vals = self.read_f32_vec(name)?;
+        ctx.buffer_from_slice(&vals)
+    }
+
+    /// Returns whether tensor `name` exists in the opened safetensors file(s).
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
     }
 
     fn load_rowwise_scale_f32(
