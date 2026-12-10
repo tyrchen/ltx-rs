@@ -38,19 +38,42 @@ fn max_abs_err(a: &[f32], b: &[f32]) -> f32 {
 }
 
 fn cpu_fwht_block(data: &mut [f64], group_size: usize) {
+    // Exact Regular Hadamard H_4^{\otimes k} / sqrt(G) matching `comfy_kitchen/tensor/int8_utils.py`.
     let inv_sqrt = 1.0 / (group_size as f64).sqrt();
+    let is_pow4 =
+        group_size >= 4 && group_size.is_power_of_two() && (group_size & 0x5555_5555) != 0;
     for chunk in data.chunks_exact_mut(group_size) {
-        let mut stride = 1;
-        while stride < group_size {
-            for base in (0..group_size).step_by(stride * 2) {
-                for off in 0..stride {
-                    let a = chunk[base + off];
-                    let b = chunk[base + off + stride];
-                    chunk[base + off] = a + b;
-                    chunk[base + off + stride] = a - b;
+        if is_pow4 {
+            let mut stride = 1;
+            while stride < group_size {
+                for base in (0..group_size).step_by(stride * 4) {
+                    for off in 0..stride {
+                        let a = chunk[base + off];
+                        let b = chunk[base + off + stride];
+                        let c = chunk[base + off + 2 * stride];
+                        let d = chunk[base + off + 3 * stride];
+                        let s = (a + b) + (c + d);
+                        chunk[base + off] = s - 2.0 * d;
+                        chunk[base + off + stride] = s - 2.0 * c;
+                        chunk[base + off + 2 * stride] = s - 2.0 * b;
+                        chunk[base + off + 3 * stride] = s - 2.0 * a;
+                    }
                 }
+                stride <<= 2;
             }
-            stride <<= 1;
+        } else {
+            let mut stride = 1;
+            while stride < group_size {
+                for base in (0..group_size).step_by(stride * 2) {
+                    for off in 0..stride {
+                        let a = chunk[base + off];
+                        let b = chunk[base + off + stride];
+                        chunk[base + off] = a + b;
+                        chunk[base + off + stride] = a - b;
+                    }
+                }
+                stride <<= 1;
+            }
         }
         for v in chunk.iter_mut() {
             *v *= inv_sqrt;

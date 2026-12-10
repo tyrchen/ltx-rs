@@ -255,10 +255,12 @@ impl GemmaTextEncoder {
 
     /// Tokenizes and encodes a text prompt into `(video_features, audio_features)` on GPU.
     ///
+    /// Matches `Lightricks/LTX-2` `TOKENIZER_MAX_LENGTH = 1024` (left-padded with `pad_token_id`).
+    ///
     /// # Errors
     /// Returns [`GemmaError`] on tokenization or GPU execution failure.
     pub fn encode_prompt(&self, prompt: &str) -> Result<EncodedPrompt, GemmaError> {
-        let (ids, mask) = self.tokenize_left_padded(prompt, 128, 1024)?;
+        let (ids, mask) = self.tokenize_left_padded(prompt, 1024, 1024)?;
         self.encode_tokens(&ids, &mask)
     }
 
@@ -287,16 +289,22 @@ impl GemmaTextEncoder {
         let eps = self.config.rms_norm_eps;
         let embed_scale = (hidden as f32).sqrt();
 
+        // Count leading left-pad tokens (`mask[t] == 0`) so causal SDPA masks them out
+        // and RoPE position IDs begin at 0 on the first valid token (`<bos>`).
+        let first_valid_pos = attention_mask.iter().position(|&m| m != 0).unwrap_or(0);
+
         // Precompute RoPE tables for sliding and full attention layers.
         let (sl_cos, sl_sin) = Gemma4TextConfig::build_rope_tables(
             seq_len,
             self.config.head_dim,
             &self.config.rope_parameters.sliding_attention,
+            first_valid_pos,
         );
         let (fl_cos, fl_sin) = Gemma4TextConfig::build_rope_tables(
             seq_len,
             self.config.global_head_dim,
             &self.config.rope_parameters.full_attention,
+            first_valid_pos,
         );
         let sl_cos_buf = self.ctx.buffer_from_slice(&sl_cos)?;
         let sl_sin_buf = self.ctx.buffer_from_slice(&sl_sin)?;
@@ -476,10 +484,12 @@ impl GemmaTextEncoder {
             )?;
             self.ops.barrier(&batch);
 
-            // 2e. Causal Sliding / Full GQA SDPA (Gemma 4 uses scale = 1.0 when QK-normed? Standard 1/sqrt(head_dim))
+            // 2e. Causal Sliding / Full GQA SDPA
+            // Official `transformers` `Gemma4TextAttention` sets `self.scaling = 1.0` because
+            // Q, K, and V are all RMSNorm-normalized before attention.
             let attn_out = arena.alloc_elems::<bf16>(seq_len * q_dim)?;
-            let attn_scale = 1.0_f32 / (head_dim as f32).sqrt();
-            self.ops.flash_sdpa_windowed(
+            let attn_scale = 1.0_f32;
+            self.ops.flash_sdpa_masked(
                 &batch,
                 q_buf,
                 k_buf,
@@ -493,6 +503,7 @@ impl GemmaTextEncoder {
                 attn_scale,
                 true,
                 sliding_window,
+                first_valid_pos,
             )?;
             self.ops.barrier(&batch);
 

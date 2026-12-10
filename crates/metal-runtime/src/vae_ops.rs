@@ -65,7 +65,9 @@ impl VaeMetalOps {
         batch.memory_barrier();
     }
 
-    /// 3D FP32 convolution `[C_in, T, H, W] -> [C_out, T, H, W]`.
+    /// 3D FP32 convolution `[C_in, T, H, W] -> [C_out, T, H, W]` with zero temporal padding
+    /// (`causal_time == false`, e.g. `LatentUpsampler`) or causal replicate temporal padding
+    /// (`causal_time == true`).
     ///
     /// # Errors
     /// Returns [`MetalError::Shape`] if dimensions overflow `u32`.
@@ -85,6 +87,45 @@ impl VaeMetalOps {
         kernel: (usize, usize, usize),
         causal_time: bool,
     ) -> Result<(), MetalError> {
+        self.conv3d_temporal_mode(
+            batch,
+            x,
+            w,
+            bias,
+            y,
+            c_in,
+            c_out,
+            t,
+            h,
+            width,
+            kernel,
+            if causal_time { 2 } else { 0 },
+        )
+    }
+
+    /// 3D FP32 convolution with explicit `temporal_pad_mode`:
+    /// - `0`: symmetric zero padding (standard `nn.Conv3d`)
+    /// - `1`: symmetric edge-frame replicate padding (`CausalConv3d(causal=False)`)
+    /// - `2`: causal edge-frame replicate padding (`CausalConv3d(causal=True)`)
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions overflow `u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv3d_temporal_mode(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        w: &MetalBuffer,
+        bias: Option<&MetalBuffer>,
+        y: BufferSlice<'_>,
+        c_in: usize,
+        c_out: usize,
+        t: usize,
+        h: usize,
+        width: usize,
+        kernel: (usize, usize, usize),
+        temporal_pad_mode: u32,
+    ) -> Result<(), MetalError> {
         let (b_buf, has_bias) = match bias {
             Some(b) => (b, 1u32),
             None => (&self.dummy_buf, 0u32),
@@ -97,7 +138,6 @@ impl VaeMetalOps {
         let kt_u = u32::try_from(kernel.0).map_err(|_| MetalError::Shape("kt".to_owned()))?;
         let kh_u = u32::try_from(kernel.1).map_err(|_| MetalError::Shape("kh".to_owned()))?;
         let kw_u = u32::try_from(kernel.2).map_err(|_| MetalError::Shape("kw".to_owned()))?;
-        let causal_u = u32::from(causal_time);
 
         batch.set_pipeline(&self.conv3d_f32);
         batch.set_slice(0, x);
@@ -112,7 +152,7 @@ impl VaeMetalOps {
         batch.set_bytes(9, &kt_u);
         batch.set_bytes(10, &kh_u);
         batch.set_bytes(11, &kw_u);
-        batch.set_bytes(12, &causal_u);
+        batch.set_bytes(12, &temporal_pad_mode);
         batch.set_bytes(13, &has_bias);
         batch.dispatch_threads((width, h, c_out * t), (width.min(16), h.min(16), 1));
         Ok(())

@@ -94,14 +94,25 @@ impl Default for AudioPatchifier {
 }
 
 impl AudioPatchifier {
-    /// Generates `[T_audio]` temporal positions in seconds matching the shared AV timeline.
+    /// Generates `[T_audio]` temporal positions in seconds matching `Lightricks/LTX-2`
+    /// `AudioPatchifier._get_audio_latent_time_in_sec` (`is_causal = true`, midpoint bounds).
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn build_positions(&self, shape: AudioLatentShape) -> Vec<f64> {
-        let step_sec = (self.hop_length * self.downsample_factor) / self.sample_rate;
-        let offset = if self.use_middle_indices { 0.5 } else { 0.0 };
+        let mel_time = |idx: usize| -> f64 {
+            let mel_frame =
+                ((idx as f64) * self.downsample_factor + 1.0 - self.downsample_factor).max(0.0);
+            mel_frame * self.hop_length / self.sample_rate
+        };
         (0..shape.frames)
-            .map(|i| (i as f64 + offset) * step_sec)
+            .map(|i| {
+                let start = mel_time(i);
+                if self.use_middle_indices {
+                    0.5 * (start + mel_time(i + 1))
+                } else {
+                    start
+                }
+            })
             .collect()
     }
 }
@@ -131,6 +142,6 @@ mod tests {
         let a_pos = AudioPatchifier::default().build_positions(a_shape);
         assert_eq!(a_pos.len(), a_shape.frames);
         let a_last = *a_pos.last().unwrap();
-        assert!((a_last - 5.02).abs() < 1e-6);
+        assert!((a_last - 4.99).abs() < 1e-6);
     }
 }

@@ -91,6 +91,7 @@ kernel void flash_sdpa_bf16_m3(
     constant float& scale [[buffer(9)]],
     constant uint& is_causal [[buffer(10)]],
     constant uint& sliding_window [[buffer(11)]],
+    constant uint& first_valid_k [[buffer(12)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
@@ -103,6 +104,9 @@ kernel void flash_sdpa_bf16_m3(
     uint k_start = (is_causal != 0 && sliding_window > 0 && q_pos + 1 > sliding_window)
         ? (q_pos + 1 - sliding_window)
         : 0u;
+    if (first_valid_k > k_start) {
+        k_start = first_valid_k;
+    }
     uint q_stride = num_heads * head_dim;
     uint kv_stride = num_kv_heads * head_dim;
 
@@ -120,28 +124,30 @@ kernel void flash_sdpa_bf16_m3(
     float running_max = -INFINITY;
     float running_sum = 0.0f;
 
-    for (uint k_pos = k_start; k_pos < k_limit; ++k_pos) {
-        ulong kv_off = (ulong)k_pos * (ulong)kv_stride + (ulong)kv_head * (ulong)head_dim;
-        device const bfloat* k_ptr = k + kv_off;
-        float dot_val = 0.0f;
-        for (uint j = 0; j < n_iters; ++j) {
-            uint d = j * 32 + lane;
-            if (d < head_dim) {
-                dot_val = fma(q_reg[j], float(k_ptr[d]), dot_val);
+    if (k_start < k_limit) {
+        for (uint k_pos = k_start; k_pos < k_limit; ++k_pos) {
+            ulong kv_off = (ulong)k_pos * (ulong)kv_stride + (ulong)kv_head * (ulong)head_dim;
+            device const bfloat* k_ptr = k + kv_off;
+            float dot_val = 0.0f;
+            for (uint j = 0; j < n_iters; ++j) {
+                uint d = j * 32 + lane;
+                if (d < head_dim) {
+                    dot_val = fma(q_reg[j], float(k_ptr[d]), dot_val);
+                }
             }
-        }
-        float score = simd_sum(dot_val) * scale;
-        float new_max = max(running_max, score);
-        float alpha = (k_pos == k_start) ? 0.0f : exp(running_max - new_max);
-        float w = exp(score - new_max);
-        running_sum = fma(running_sum, alpha, w);
-        running_max = new_max;
+            float score = simd_sum(dot_val) * scale;
+            float new_max = max(running_max, score);
+            float alpha = (k_pos == k_start) ? 0.0f : exp(running_max - new_max);
+            float w = exp(score - new_max);
+            running_sum = fma(running_sum, alpha, w);
+            running_max = new_max;
 
-        device const bfloat* v_ptr = v + kv_off;
-        for (uint j = 0; j < n_iters; ++j) {
-            uint d = j * 32 + lane;
-            if (d < head_dim) {
-                acc[j] = fma(acc[j], alpha, w * float(v_ptr[d]));
+            device const bfloat* v_ptr = v + kv_off;
+            for (uint j = 0; j < n_iters; ++j) {
+                uint d = j * 32 + lane;
+                if (d < head_dim) {
+                    acc[j] = fma(acc[j], alpha, w * float(v_ptr[d]));
+                }
             }
         }
     }

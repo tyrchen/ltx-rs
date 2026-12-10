@@ -141,12 +141,25 @@ impl Embeddings1DConnector {
             )));
         }
 
-        // Replace masked (padded) positions with tiled learnable registers (matching LTX-2).
-        let mut h_init = features.to_vec();
+        // Official LTX-2 `EmbeddingsProcessor._compute_right_pad_order`:
+        // Move all valid tokens to the front `[0..n_valid)` (preserving relative order) and
+        // push masked/padded slots to the right `[n_valid..seq_len)` before replacing them
+        // with tiled `learnable_registers`.
+        let mut h_init = vec![bf16::ZERO; seq_len * self.dim];
+        let mut right_valid = vec![false; seq_len];
+        let mut write_idx = 0usize;
+        for (t, &valid) in attention_mask.iter().enumerate() {
+            if valid != 0 {
+                h_init[write_idx * self.dim..(write_idx + 1) * self.dim]
+                    .copy_from_slice(&features[t * self.dim..(t + 1) * self.dim]);
+                right_valid[write_idx] = true;
+                write_idx += 1;
+            }
+        }
         if self.num_registers > 0 && self.learnable_registers.len() == self.num_registers * self.dim
         {
-            for (t, &valid) in attention_mask.iter().enumerate() {
-                if valid == 0 {
+            for (t, &is_valid) in right_valid.iter().enumerate() {
+                if !is_valid {
                     let reg_row = t % self.num_registers;
                     h_init[t * self.dim..(t + 1) * self.dim].copy_from_slice(
                         &self.learnable_registers[reg_row * self.dim..(reg_row + 1) * self.dim],
@@ -167,7 +180,7 @@ impl Embeddings1DConnector {
             .map_or(self.dim * 4, |b| b.ff_in.out_features());
         let arena = ScratchArena::new(
             ctx,
-            seq_len * (self.dim * 8 + ff_dim * 2 + self.heads) * 2 + 2 * 1024 * 1024,
+            seq_len * (self.dim * 16 + ff_dim * 4 + self.heads) * 2 + 8 * 1024 * 1024,
         )?;
         let attn_scale = 1.0_f32 / (self.head_dim as f32).sqrt();
 

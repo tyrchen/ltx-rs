@@ -93,23 +93,45 @@ pub fn ancestral_euler_step_f32(
         )));
     }
 
-    if sigma_next <= 0.0 || eta <= 0.0 || sigma <= 0.0 {
+    if sigma_next <= 0.0 || sigma <= 0.0 {
         return euler_step_f32(sample, velocity, sigma, sigma_next, out);
     }
 
-    let s2 = f64::from(sigma) * f64::from(sigma);
-    let sn2 = f64::from(sigma_next) * f64::from(sigma_next);
-    let sigma_up =
-        (f64::from(eta) * ((sn2 * (s2 - sn2).max(0.0)) / s2).sqrt()).min(f64::from(sigma_next));
-    let sigma_down = (sn2 - sigma_up * sigma_up).max(0.0).sqrt();
+    // Exact Rectified Flow `EulerAncestralDiffusionStep` (`Lightricks/LTX-2` `diffusion_steps.py`):
+    //   denoised = x - sigma * velocity
+    //   downstep_ratio = 1.0 + (sigma_next / sigma - 1.0) * eta
+    //   sigma_down = sigma_next * downstep_ratio
+    //   x_next = (sigma_down / sigma) * x + (1 - sigma_down / sigma) * denoised
+    //   if eta > 0:
+    //     alpha_ratio = (1 - sigma_next) / (1 - sigma_down)
+    //     renoise_coeff = sqrt(max(0, sigma_next^2 - sigma_down^2 * alpha_ratio^2))
+    //     x_next = alpha_ratio * x_next + noise * s_noise * renoise_coeff
+    let s = f64::from(sigma);
+    let sn = f64::from(sigma_next);
+    let eta64 = f64::from(eta);
+    let downstep_ratio = 1.0 + (sn / s - 1.0) * eta64;
+    let sigma_down = sn * downstep_ratio;
+    let sigma_down_ratio = sigma_down / s;
+
+    let (alpha_ratio, noise_coeff) = if eta > 0.0 {
+        let alpha_next = 1.0 - sn;
+        let alpha_down = 1.0 - sigma_down;
+        let ar = alpha_next / alpha_down;
+        let rc = (sn * sn - sigma_down * sigma_down * ar * ar)
+            .max(0.0)
+            .sqrt();
+        (ar, rc * f64::from(s_noise))
+    } else {
+        (1.0, 0.0)
+    };
 
     #[allow(clippy::cast_possible_truncation)]
-    let dt = (sigma_down - f64::from(sigma)) as f32;
-    #[allow(clippy::cast_possible_truncation)]
-    let noise_coeff = (sigma_up * f64::from(s_noise)) as f32;
-
     for i in 0..sample.len() {
-        out[i] = sample[i] + dt * velocity[i] + noise_coeff * noise[i];
+        let x = f64::from(sample[i]);
+        let denoised = x - s * f64::from(velocity[i]);
+        let x_det = sigma_down_ratio * x + (1.0 - sigma_down_ratio) * denoised;
+        let x_next = alpha_ratio * x_det + noise_coeff * f64::from(noise[i]);
+        out[i] = x_next as f32;
     }
     Ok(())
 }

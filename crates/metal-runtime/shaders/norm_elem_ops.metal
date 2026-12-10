@@ -98,6 +98,102 @@ kernel void rmsnorm_adaln_bf16(
     }
 }
 
+/// Fused LayerNorm (zero-mean, elementwise_affine=False) + AdaLN modulation
+/// (used at LTX-2.5 DiT final `norm_out` and `audio_norm_out`):
+/// `y[r, d] = ((x[r, d] - mean) * rsqrt(var + eps)) * (1.0 + scale[d]) + shift[d]`.
+/// Grid: `(num_rows, 1, 1)` threadgroups, Threadgroup: `(256, 1, 1)`.
+kernel void layernorm_adaln_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* scale [[buffer(1)]],
+    device const bfloat* shift [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    constant uint& dim [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    device const bfloat* x_row = x + (ulong)row * (ulong)dim;
+    device bfloat* y_row = y + (ulong)row * (ulong)dim;
+
+    float sum = 0.0f;
+    for (uint d = tid; d < dim; d += 256) {
+        sum += float(x_row[d]);
+    }
+    sum = simd_sum(sum);
+
+    threadgroup float sg_sums[8];
+    if (lane == 0) sg_sums[sgitg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0) {
+        float v = (lane < 8) ? sg_sums[lane] : 0.0f;
+        float total = simd_sum(v);
+        if (lane == 0) sg_sums[0] = total / float(dim);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = sg_sums[0];
+
+    float var_sum = 0.0f;
+    for (uint d = tid; d < dim; d += 256) {
+        float diff = float(x_row[d]) - mean;
+        var_sum = fma(diff, diff, var_sum);
+    }
+    var_sum = simd_sum(var_sum);
+    if (lane == 0) sg_sums[sgitg] = var_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0) {
+        float v = (lane < 8) ? sg_sums[lane] : 0.0f;
+        float total = simd_sum(v);
+        if (lane == 0) sg_sums[0] = rsqrt(total / float(dim) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_std = sg_sums[0];
+
+    for (uint d = tid; d < dim; d += 256) {
+        float norm_v = (float(x_row[d]) - mean) * inv_std;
+        float out_v = fma(norm_v, 1.0f + float(scale[d]), float(shift[d]));
+        y_row[d] = bfloat(out_v);
+    }
+}
+
+/// Pure affine AdaLN modulation WITHOUT normalization (for LTX-2.5 cross-attention K/V context):
+/// `y[r, d] = x[r, d] * (1.0 + scale[d]) + shift[d]`.
+/// Grid: `(dim, num_rows, 1)` threads.
+kernel void affine_mod_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* scale [[buffer(1)]],
+    device const bfloat* shift [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    constant uint& num_rows [[buffer(4)]],
+    constant uint& dim [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint r = gid.y;
+    if (d >= dim || r >= num_rows) return;
+    ulong idx = (ulong)r * (ulong)dim + (ulong)d;
+    y[idx] = bfloat(fma(float(x[idx]), 1.0f + float(scale[d]), float(shift[d])));
+}
+
+/// Broadcast row add in-place: `x[r, d] += bias[d]` for `r in [0..num_rows)`.
+/// Used for `keyframes_abs_pos_embedding` on the first latent frame tokens.
+kernel void add_broadcast_row_bf16(
+    device bfloat* x [[buffer(0)]],
+    device const bfloat* vec [[buffer(1)]],
+    constant uint& num_rows [[buffer(2)]],
+    constant uint& dim [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint r = gid.y;
+    if (d >= dim || r >= num_rows) return;
+    ulong idx = (ulong)r * (ulong)dim + (ulong)d;
+    x[idx] = bfloat(float(x[idx]) + float(vec[d]));
+}
+
 /// Fused gated residual connection: `out[r, d] = x[r, d] + gate[d] * y[r, d]`.
 /// Supports in-place (`out == x`).
 kernel void residual_gate_add_bf16(

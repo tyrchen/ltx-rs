@@ -28,6 +28,9 @@ pub struct MetalOps {
     bf16_gemm_nax_64: Option<Pso>,
     rmsnorm_bf16: Pso,
     rmsnorm_adaln_bf16: Pso,
+    layernorm_adaln_bf16: Pso,
+    affine_mod_bf16: Pso,
+    add_broadcast_row_bf16: Pso,
     residual_gate_add_bf16: Pso,
     gelu_approx_bf16: Pso,
     silu_bf16: Pso,
@@ -92,6 +95,9 @@ impl MetalOps {
             },
             rmsnorm_bf16: ctx.pipeline("rmsnorm_bf16")?,
             rmsnorm_adaln_bf16: ctx.pipeline("rmsnorm_adaln_bf16")?,
+            layernorm_adaln_bf16: ctx.pipeline("layernorm_adaln_bf16")?,
+            affine_mod_bf16: ctx.pipeline("affine_mod_bf16")?,
+            add_broadcast_row_bf16: ctx.pipeline("add_broadcast_row_bf16")?,
             residual_gate_add_bf16: ctx.pipeline("residual_gate_add_bf16")?,
             gelu_approx_bf16: ctx.pipeline("gelu_approx_bf16")?,
             silu_bf16: ctx.pipeline("silu_bf16")?,
@@ -419,6 +425,106 @@ impl MetalOps {
         batch.set_bytes(5, &eps);
         batch.set_bytes(6, &per_row_u);
         batch.dispatch_threadgroups((num_rows, 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Fused `LayerNorm(x) * (1 + scale) + shift` over `[num_rows, dim]` BF16
+    /// (zero-mean `nn.LayerNorm(elementwise_affine=False)` matching LTX-2.5 DiT final `norm_out`).
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if bounds are invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layernorm_adaln(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        scale: BufferSlice<'_>,
+        shift: BufferSlice<'_>,
+        y: BufferSlice<'_>,
+        num_rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<(), MetalError> {
+        check_bf16_bounds("layernorm_adaln.x", x, num_rows, dim)?;
+        check_bf16_bounds("layernorm_adaln.y", y, num_rows, dim)?;
+        check_bf16_bounds("layernorm_adaln.scale", scale, 1, dim)?;
+        check_bf16_bounds("layernorm_adaln.shift", shift, 1, dim)?;
+        if num_rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        let dim_u = to_u32("layernorm_adaln.dim", dim)?;
+        batch.set_pipeline(&self.layernorm_adaln_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, scale);
+        batch.set_slice(2, shift);
+        batch.set_slice(3, y);
+        batch.set_bytes(4, &dim_u);
+        batch.set_bytes(5, &eps);
+        batch.dispatch_threadgroups((num_rows, 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Pure affine AdaLN modulation WITHOUT normalization: `y = x * (1 + scale) + shift`
+    /// (matching LTX-2.5 `apply_cross_attention_adaln` on text K/V context).
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if bounds are invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn affine_mod(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        scale: BufferSlice<'_>,
+        shift: BufferSlice<'_>,
+        y: BufferSlice<'_>,
+        num_rows: usize,
+        dim: usize,
+    ) -> Result<(), MetalError> {
+        check_bf16_bounds("affine_mod.x", x, num_rows, dim)?;
+        check_bf16_bounds("affine_mod.y", y, num_rows, dim)?;
+        check_bf16_bounds("affine_mod.scale", scale, 1, dim)?;
+        check_bf16_bounds("affine_mod.shift", shift, 1, dim)?;
+        if num_rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        let rows_u = to_u32("affine_mod.rows", num_rows)?;
+        let dim_u = to_u32("affine_mod.dim", dim)?;
+        batch.set_pipeline(&self.affine_mod_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, scale);
+        batch.set_slice(2, shift);
+        batch.set_slice(3, y);
+        batch.set_bytes(4, &rows_u);
+        batch.set_bytes(5, &dim_u);
+        batch.dispatch_threads((dim, num_rows, 1), (dim.min(256), 1, 1));
+        Ok(())
+    }
+
+    /// In-place broadcast row add: `x[r, d] += vec[d]` for `r in 0..num_rows`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if bounds are invalid.
+    pub fn add_broadcast_row(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        vec: BufferSlice<'_>,
+        num_rows: usize,
+        dim: usize,
+    ) -> Result<(), MetalError> {
+        check_bf16_bounds("add_broadcast_row.x", x, num_rows, dim)?;
+        check_bf16_bounds("add_broadcast_row.vec", vec, 1, dim)?;
+        if num_rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        let rows_u = to_u32("add_broadcast_row.rows", num_rows)?;
+        let dim_u = to_u32("add_broadcast_row.dim", dim)?;
+        batch.set_pipeline(&self.add_broadcast_row_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, vec);
+        batch.set_bytes(2, &rows_u);
+        batch.set_bytes(3, &dim_u);
+        batch.dispatch_threads((dim, num_rows, 1), (dim.min(256), 1, 1));
         Ok(())
     }
 
@@ -951,7 +1057,8 @@ impl MetalOps {
         )
     }
 
-    /// FlashAttention with optional `sliding_window` (0 disables windowing) and `head_dim <= 512`.
+    /// FlashAttention with optional `sliding_window` (0 disables windowing), optional
+    /// `first_valid_k` (masks left-padded tokens `[0..first_valid_k)`), and `head_dim <= 512`.
     ///
     /// # Errors
     /// Returns [`MetalError::Shape`] if dimensions or buffer bounds are invalid.
@@ -971,6 +1078,46 @@ impl MetalOps {
         scale: f32,
         is_causal: bool,
         sliding_window: usize,
+    ) -> Result<(), MetalError> {
+        self.flash_sdpa_masked(
+            batch,
+            q,
+            k,
+            v,
+            out,
+            l_q,
+            l_k,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            scale,
+            is_causal,
+            sliding_window,
+            0,
+        )
+    }
+
+    /// FlashAttention with optional `sliding_window` and left-padding mask (`first_valid_k`).
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions or buffer bounds are invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_sdpa_masked(
+        &self,
+        batch: &CommandBatch,
+        q: BufferSlice<'_>,
+        k: BufferSlice<'_>,
+        v: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        l_q: usize,
+        l_k: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+        is_causal: bool,
+        sliding_window: usize,
+        first_valid_k: usize,
     ) -> Result<(), MetalError> {
         if num_kv_heads == 0 || !num_heads.is_multiple_of(num_kv_heads) {
             return Err(MetalError::Shape(format!(
@@ -997,8 +1144,10 @@ impl MetalOps {
         let d_u = to_u32("flash_sdpa.head_dim", head_dim)?;
         let causal_u = u32::from(is_causal);
         let win_u = to_u32("flash_sdpa.sliding_window", sliding_window)?;
+        let fvk_u = to_u32("flash_sdpa.first_valid_k", first_valid_k)?;
 
         if sliding_window == 0
+            && first_valid_k == 0
             && (head_dim == 64 || head_dim == 128)
             && l_q >= 8
             && let Some(pso) = &self.flash_sdpa_bf16_nax
@@ -1030,6 +1179,7 @@ impl MetalOps {
             batch.set_bytes(9, &scale);
             batch.set_bytes(10, &causal_u);
             batch.set_bytes(11, &win_u);
+            batch.set_bytes(12, &fvk_u);
             batch.dispatch_threadgroups((num_heads, l_q, 1), (32, 1, 1));
         }
         Ok(())

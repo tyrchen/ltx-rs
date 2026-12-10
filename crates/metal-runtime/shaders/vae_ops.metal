@@ -7,8 +7,11 @@ using namespace metal;
 // ============================================================================
 
 /// 3D Convolution in FP32: `x[C_in, T, H, W]`, `w[C_out, C_in, kt, kh, kw]`, `bias[C_out]`
-/// -> `y[C_out, T, H, W]` with symmetric zero padding `(kt/2, kh/2, kw/2)` (or causal time pad
-/// when `causal_time != 0`: pad `(kt-1, 0)` on T).
+/// -> `y[C_out, T, H, W]`.
+/// `temporal_pad_mode`:
+///   - `0`: symmetric zero padding `(kt/2, kt/2)` (standard `nn.Conv3d`, e.g. `LatentUpsampler`)
+///   - `1`: symmetric edge-frame replicate padding `(kt/2, kt/2)` (`CausalConv3d(causal=False)`)
+///   - `2`: causal edge-frame replicate padding `(kt-1, 0)` (`CausalConv3d(causal=True)`)
 /// Grid: `(W, H, C_out * T)` threads.
 kernel void conv3d_f32(
     device const float* x [[buffer(0)]],
@@ -23,7 +26,7 @@ kernel void conv3d_f32(
     constant uint& kt [[buffer(9)]],
     constant uint& kh [[buffer(10)]],
     constant uint& kw [[buffer(11)]],
-    constant uint& causal_time [[buffer(12)]],
+    constant uint& temporal_pad_mode [[buffer(12)]],
     constant uint& has_bias [[buffer(13)]],
     uint3 gid [[thread_position_in_grid]]
 ) {
@@ -35,7 +38,7 @@ kernel void conv3d_f32(
     uint oc = ct / t_dim;
     uint ot = ct % t_dim;
 
-    int pad_t = (causal_time != 0) ? int(kt - 1) : int(kt / 2);
+    int pad_t = (temporal_pad_mode == 2u) ? int(kt - 1) : int(kt / 2);
     int pad_h = int(kh / 2);
     int pad_w = int(kw / 2);
 
@@ -44,31 +47,88 @@ kernel void conv3d_f32(
     ulong hw = (ulong)h_dim * (ulong)w_dim;
     ulong thw = (ulong)t_dim * hw;
 
-    for (uint ic = 0; ic < c_in; ++ic) {
-        ulong x_ic_base = (ulong)ic * thw;
-        ulong w_ic_base = w_oc_base + (ulong)ic * (ulong)(kt * kh * kw);
-        for (uint dt = 0; dt < kt; ++dt) {
+    if (kt == 3u && kh == 3u && kw == 3u) {
+        int it_idx[3];
+        bool it_valid[3];
+        for (uint dt = 0; dt < 3; ++dt) {
             int it = int(ot) + int(dt) - pad_t;
-            // For causal time conv, replicate frame 0 (matching LTX-2 CausalConv3d).
             if (it < 0) {
-                if (causal_time != 0) {
-                    it = 0;
-                } else {
-                    continue;
+                if (temporal_pad_mode != 0u) { it = 0; it_valid[dt] = true; }
+                else { it_valid[dt] = false; }
+            } else if (it >= int(t_dim)) {
+                if (temporal_pad_mode != 0u) { it = int(t_dim) - 1; it_valid[dt] = true; }
+                else { it_valid[dt] = false; }
+            } else {
+                it_valid[dt] = true;
+            }
+            it_idx[dt] = it;
+        }
+        int ih_idx[3];
+        bool ih_valid[3];
+        for (uint dh = 0; dh < 3; ++dh) {
+            int ih = int(oh) + int(dh) - 1;
+            ih_valid[dh] = (ih >= 0 && ih < int(h_dim));
+            ih_idx[dh] = ih;
+        }
+        int iw_idx[3];
+        bool iw_valid[3];
+        for (uint dw = 0; dw < 3; ++dw) {
+            int iw = int(ow) + int(dw) - 1;
+            iw_valid[dw] = (iw >= 0 && iw < int(w_dim));
+            iw_idx[dw] = iw;
+        }
+
+        for (uint ic = 0; ic < c_in; ++ic) {
+            ulong x_ic_base = (ulong)ic * thw;
+            ulong w_ic_base = w_oc_base + (ulong)ic * 27ul;
+            #pragma clang loop unroll(full)
+            for (uint dt = 0; dt < 3; ++dt) {
+                if (!it_valid[dt]) continue;
+                ulong x_t_base = x_ic_base + (ulong)it_idx[dt] * hw;
+                ulong w_t_base = w_ic_base + (ulong)dt * 9ul;
+                #pragma clang loop unroll(full)
+                for (uint dh = 0; dh < 3; ++dh) {
+                    if (!ih_valid[dh]) continue;
+                    ulong x_h_base = x_t_base + (ulong)ih_idx[dh] * (ulong)w_dim;
+                    ulong w_h_base = w_t_base + (ulong)dh * 3ul;
+                    if (iw_valid[0]) acc = fma(x[x_h_base + (ulong)iw_idx[0]], w[w_h_base + 0ul], acc);
+                    if (iw_valid[1]) acc = fma(x[x_h_base + (ulong)iw_idx[1]], w[w_h_base + 1ul], acc);
+                    if (iw_valid[2]) acc = fma(x[x_h_base + (ulong)iw_idx[2]], w[w_h_base + 2ul], acc);
                 }
             }
-            if (it >= int(t_dim)) continue;
-            ulong x_t_base = x_ic_base + (ulong)it * hw;
-            ulong w_t_base = w_ic_base + (ulong)dt * (ulong)(kh * kw);
-            for (uint dh = 0; dh < kh; ++dh) {
-                int ih = int(oh) + int(dh) - pad_h;
-                if (ih < 0 || ih >= int(h_dim)) continue;
-                ulong x_h_base = x_t_base + (ulong)ih * (ulong)w_dim;
-                ulong w_h_base = w_t_base + (ulong)dh * (ulong)kw;
-                for (uint dw = 0; dw < kw; ++dw) {
-                    int iw = int(ow) + int(dw) - pad_w;
-                    if (iw < 0 || iw >= int(w_dim)) continue;
-                    acc = fma(x[x_h_base + (ulong)iw], w[w_h_base + (ulong)dw], acc);
+        }
+    } else {
+        for (uint ic = 0; ic < c_in; ++ic) {
+            ulong x_ic_base = (ulong)ic * thw;
+            ulong w_ic_base = w_oc_base + (ulong)ic * (ulong)(kt * kh * kw);
+            for (uint dt = 0; dt < kt; ++dt) {
+                int it = int(ot) + int(dt) - pad_t;
+                if (it < 0) {
+                    if (temporal_pad_mode != 0u) {
+                        it = 0;
+                    } else {
+                        continue;
+                    }
+                }
+                if (it >= int(t_dim)) {
+                    if (temporal_pad_mode != 0u) {
+                        it = int(t_dim) - 1;
+                    } else {
+                        continue;
+                    }
+                }
+                ulong x_t_base = x_ic_base + (ulong)it * hw;
+                ulong w_t_base = w_ic_base + (ulong)dt * (ulong)(kh * kw);
+                for (uint dh = 0; dh < kh; ++dh) {
+                    int ih = int(oh) + int(dh) - pad_h;
+                    if (ih < 0 || ih >= int(h_dim)) continue;
+                    ulong x_h_base = x_t_base + (ulong)ih * (ulong)w_dim;
+                    ulong w_h_base = w_t_base + (ulong)dh * (ulong)kw;
+                    for (uint dw = 0; dw < kw; ++dw) {
+                        int iw = int(ow) + int(dw) - pad_w;
+                        if (iw < 0 || iw >= int(w_dim)) continue;
+                        acc = fma(x[x_h_base + (ulong)iw], w[w_h_base + (ulong)dw], acc);
+                    }
                 }
             }
         }

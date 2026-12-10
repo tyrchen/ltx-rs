@@ -299,12 +299,16 @@ impl LtxPipeline {
                     "Running x2 Spatial Latent Upscaler...".to_owned(),
                 );
                 let (up_cthw, v_shape_s2) = {
+                    let (mean, std) = ConvVideoDecoder::read_per_channel_stats(&paths.video_vae)?;
+                    let unnorm_s1 = apply_channel_stats(&v_cthw_s1, v_shape_s1, &mean, &std, false);
                     let upsampler = SpatialLatentUpsampler::load(
                         self.ctx.clone(),
                         self.vae_ops.clone(),
                         &paths.spatial_upscaler,
                     )?;
-                    upsampler.upsample(&v_cthw_s1, v_shape_s1)?
+                    let (up_unnorm, shape_s2) = upsampler.upsample(&unnorm_s1, v_shape_s1)?;
+                    let up_norm = apply_channel_stats(&up_unnorm, shape_s2, &mean, &std, true);
+                    (up_norm, shape_s2)
                 };
 
                 // Re-noise upscaled latent to STAGE_2_DISTILLED_SIGMA_VALUES[0]
@@ -470,6 +474,35 @@ impl LtxPipeline {
 #[must_use]
 pub fn sidecar_meta_path(mp4_path: &Path) -> PathBuf {
     mp4_path.with_extension("json")
+}
+
+/// Applies Video VAE per-channel normalization (`normalize == true`: `(x - mean) / std`)
+/// or denormalization (`normalize == false`: `x * std + mean`) on `[C, T, H, W]` FP32 latents.
+fn apply_channel_stats(
+    cthw: &[f32],
+    shape: VideoLatentShape,
+    mean: &[f32],
+    std: &[f32],
+    normalize: bool,
+) -> Vec<f32> {
+    let spatial = shape.num_tokens();
+    let mut out = vec![0.0_f32; cthw.len()];
+    for ci in 0..shape.channels {
+        let m = mean.get(ci).copied().unwrap_or(0.0);
+        let s = std.get(ci).copied().unwrap_or(1.0);
+        let off = ci * spatial;
+        if normalize {
+            let inv_s = if s.abs() > 1e-12 { 1.0 / s } else { 1.0 };
+            for i in 0..spatial {
+                out[off + i] = (cthw[off + i] - m) * inv_s;
+            }
+        } else {
+            for i in 0..spatial {
+                out[off + i] = cthw[off + i] * s + m;
+            }
+        }
+    }
+    out
 }
 
 /// Permutes token-major `[T*H*W, C]` -> channel-first `[C, T, H, W]`.

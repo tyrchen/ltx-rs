@@ -226,6 +226,26 @@ impl ConvVideoDecoder {
         })
     }
 
+    /// Reads `(mean-of-means, std-of-means)` per-channel statistics from a Video VAE checkpoint
+    /// without allocating GPU decoder weights (used around `SpatialLatentUpsampler` in Stage 2).
+    ///
+    /// # Errors
+    /// Returns [`VaeError`] if the checkpoint cannot be opened.
+    pub fn read_per_channel_stats(path: &Path) -> Result<(Vec<f32>, Vec<f32>), VaeError> {
+        let reader = SafetensorsReader::open_file(path)?;
+        let mean = if reader.contains("per_channel_statistics.mean-of-means") {
+            reader.read_f32_vec("per_channel_statistics.mean-of-means")?
+        } else {
+            vec![0.0_f32; 128]
+        };
+        let std = if reader.contains("per_channel_statistics.std-of-means") {
+            reader.read_f32_vec("per_channel_statistics.std-of-means")?
+        } else {
+            vec![1.0_f32; 128]
+        };
+        Ok((mean, std))
+    }
+
     /// Decodes a video latent `[C, T, H, W]` (FP32) into RGB24 pixel frames.
     /// Automatically applies spatial tiling (`tile_hw = 8`, overlap = 2) when `H > 12 || W > 12`
     /// so peak GPU memory stays under ~3 GiB even at `1024x1536`.
@@ -257,12 +277,14 @@ impl ConvVideoDecoder {
             }
         }
 
-        if h <= 12 && w <= 12 {
+        // Untiled decode up to 768x768 (24x24 latent -> ~1.8 GiB total GPU footprint on Apple Silicon);
+        // larger resolutions (e.g. 1024x1536) automatically use large spatial tiles with feathering.
+        if h <= 24 && w <= 24 {
             return self.decode_tile(&denorm, c, t, h, w);
         }
 
         // Spatial tiling with linear complementary feathering.
-        self.decode_tiled_spatial(&denorm, c, t, h, w, 8, 2)
+        self.decode_tiled_spatial(&denorm, c, t, h, w, 20, 4)
     }
 
     fn decode_tile(
@@ -273,12 +295,13 @@ impl ConvVideoDecoder {
         mut h: usize,
         mut w: usize,
     ) -> Result<DecodedVideoFrames, VaeError> {
+        let temporal_mode = if self.causal { 2u32 } else { 1u32 };
         let x0 = self.ctx.buffer_from_slice(denorm)?;
         let mut c = self.conv_in.c_out;
         let mut cur = self.ctx.alloc_buffer(c * t * h * w * 4)?;
         {
             let b = self.ctx.begin_batch()?;
-            self.ops.conv3d(
+            self.ops.conv3d_temporal_mode(
                 &b,
                 x0.as_slice(),
                 &self.conv_in.weight,
@@ -290,7 +313,7 @@ impl ConvVideoDecoder {
                 h,
                 w,
                 (3, 3, 3),
-                self.causal,
+                temporal_mode,
             )?;
             b.commit_and_wait()?;
         }
@@ -316,7 +339,7 @@ impl ConvVideoDecoder {
                         self.ops
                             .silu_f32(&b, tmp1.as_slice(), tmp1.as_slice(), elems)?;
                         self.ops.barrier(&b);
-                        self.ops.conv3d(
+                        self.ops.conv3d_temporal_mode(
                             &b,
                             tmp1.as_slice(),
                             &rb.conv1.weight,
@@ -328,7 +351,7 @@ impl ConvVideoDecoder {
                             h,
                             w,
                             (3, 3, 3),
-                            self.causal,
+                            temporal_mode,
                         )?;
                         self.ops.barrier(&b);
                         self.ops.pixel_norm(
@@ -343,7 +366,7 @@ impl ConvVideoDecoder {
                         self.ops
                             .silu_f32(&b, tmp2.as_slice(), tmp2.as_slice(), elems)?;
                         self.ops.barrier(&b);
-                        self.ops.conv3d(
+                        self.ops.conv3d_temporal_mode(
                             &b,
                             tmp2.as_slice(),
                             &rb.conv2.weight,
@@ -355,7 +378,7 @@ impl ConvVideoDecoder {
                             h,
                             w,
                             (3, 3, 3),
-                            self.causal,
+                            temporal_mode,
                         )?;
                         self.ops.barrier(&b);
                         self.ops.add_f32(
@@ -380,7 +403,7 @@ impl ConvVideoDecoder {
                     let w_out = w * sw;
                     let next = self.ctx.alloc_buffer(*c_out * t_out * h_out * w_out * 4)?;
                     let b = self.ctx.begin_batch()?;
-                    self.ops.conv3d(
+                    self.ops.conv3d_temporal_mode(
                         &b,
                         cur.as_slice(),
                         &conv.weight,
@@ -392,7 +415,7 @@ impl ConvVideoDecoder {
                         h,
                         w,
                         (3, 3, 3),
-                        self.causal,
+                        temporal_mode,
                     )?;
                     self.ops.barrier(&b);
                     self.ops.depth_to_space_3d(
@@ -430,7 +453,7 @@ impl ConvVideoDecoder {
             self.ops
                 .silu_f32(&b, norm_buf.as_slice(), norm_buf.as_slice(), elems)?;
             self.ops.barrier(&b);
-            self.ops.conv3d(
+            self.ops.conv3d_temporal_mode(
                 &b,
                 norm_buf.as_slice(),
                 &self.conv_out.weight,
@@ -442,7 +465,7 @@ impl ConvVideoDecoder {
                 h,
                 w,
                 (3, 3, 3),
-                self.causal,
+                temporal_mode,
             )?;
             b.commit_and_wait()?;
         }
@@ -463,7 +486,10 @@ impl ConvVideoDecoder {
                             let x_px = wi * ps + pw;
                             let dst = ((ft * px_h + y_px) * px_w + x_px) * 3;
                             for ch in 0..3 {
-                                let pc = (ch * ps + ph) * ps + pw;
+                                // Official LTX-2 `video_vae/ops.py::unpatchify`:
+                                // `rearrange(x, "b (c p r q) f h w -> b c (f p) (h q) (w r)")`
+                                // where `r` (width `pw`) precedes `q` (height `ph`).
+                                let pc = (ch * ps + pw) * ps + ph;
                                 let src = ((pc * t + ft) * h + hi) * w + wi;
                                 let val = (patched[src].clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0;
                                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

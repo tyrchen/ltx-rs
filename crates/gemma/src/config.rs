@@ -155,13 +155,15 @@ impl Gemma4TextConfig {
     }
 
     /// Precomputes shared-across-heads `(cos, sin)` tables `[seq_len, head_dim / 2]` for
-    /// either standard or Gemma 4 proportional partial RoPE.
+    /// either standard or Gemma 4 proportional partial RoPE, starting position IDs at `0`
+    /// from `first_valid_pos` (matching left-padded HuggingFace `attention_mask.cumsum(-1) - 1`).
     #[must_use]
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn build_rope_tables(
         seq_len: usize,
         head_dim: usize,
         params: &RopeParams,
+        first_valid_pos: usize,
     ) -> (Vec<f32>, Vec<f32>) {
         let half_d = head_dim / 2;
         let rotary_dim = ((head_dim as f64) * params.partial_rotary_factor)
@@ -183,9 +185,9 @@ impl Gemma4TextConfig {
 
         let mut cos = vec![1.0_f32; seq_len * half_d];
         let mut sin = vec![0.0_f32; seq_len * half_d];
-        for pos in 0..seq_len {
-            let p = pos as f64;
-            let row = pos * half_d;
+        for idx in 0..seq_len {
+            let p = idx.saturating_sub(first_valid_pos) as f64;
+            let row = idx * half_d;
             for i in 0..rot_half {
                 let angle = p * inv_freq[i];
                 cos[row + i] = angle.cos() as f32;

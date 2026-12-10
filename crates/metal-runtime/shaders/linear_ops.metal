@@ -7,14 +7,20 @@ using namespace mpp::tensor_ops;
 #endif
 
 // ============================================================================
-// Block-wise Normalized Fast Walsh-Hadamard Transform (ConvRot activation hook)
+// Block-wise Normalized Regular Hadamard Transform (ConvRot activation hook)
+// Matches `comfy_kitchen/tensor/int8_utils.py::_build_hadamard`:
+//   H_4 = [[ 1,  1,  1, -1],
+//          [ 1,  1, -1,  1],
+//          [ 1, -1,  1,  1],
+//          [-1,  1,  1,  1]]
+//   H_G = (H_4 \otimes ... \otimes H_4) / sqrt(G)  for G = 4^k (G = 256 -> 4 radix-4 stages)
 // ============================================================================
 
-/// Applies normalized block-wise Walsh-Hadamard transform (scale = 1 / sqrt(group_size))
+/// Applies normalized block-wise Regular Hadamard transform (`H_4^{\otimes k} / sqrt(group_size)`)
 /// along the K dimension of `x[M, K]` (BF16) -> `y[M, K]` (BF16). Safe for in-place (`x == y`).
-/// Supports power-of-2 `group_size` in `[2..=1024]` dividing `k_dim`.
+/// Supports power-of-4 `group_size` in `{4, 16, 64, 256, 1024}` dividing `k_dim`.
 /// Grid: `(k_dim / group_size, m_dim, 1)` threadgroups.
-/// Threadgroup: `(min(group_size / 2, 256), 1, 1)`.
+/// Threadgroup: `(min(group_size / 4, 256), 1, 1)` (or at least 1).
 kernel void fwht_block_bf16(
     device const bfloat* x [[buffer(0)]],
     device bfloat* y [[buffer(1)]],
@@ -39,20 +45,47 @@ kernel void fwht_block_bf16(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint half_g = group_size >> 1;
-    for (uint stride = 1; stride < group_size; stride <<= 1) {
-        uint mask = stride - 1;
-        for (uint p = tid; p < half_g; p += tg_size) {
-            uint b_idx = p / stride;
-            uint off = p & mask;
-            uint i0 = (b_idx * (stride << 1)) + off;
-            uint i1 = i0 + stride;
-            float a = buf[i0];
-            float b = buf[i1];
-            buf[i0] = a + b;
-            buf[i1] = a - b;
+    // Check if group_size is an exact power of 4 (4, 16, 64, 256, 1024).
+    bool is_pow4 = (group_size >= 4u) && ((group_size & (group_size - 1u)) == 0u) && ((group_size & 0x55555555u) != 0u);
+    if (is_pow4) {
+        uint quad_g = group_size >> 2;
+        for (uint stride = 1; stride < group_size; stride <<= 2) {
+            uint mask = stride - 1;
+            for (uint p = tid; p < quad_g; p += tg_size) {
+                uint b_idx = p / stride;
+                uint off = p & mask;
+                uint i0 = (b_idx * (stride << 2)) + off;
+                uint i1 = i0 + stride;
+                uint i2 = i1 + stride;
+                uint i3 = i2 + stride;
+                float a = buf[i0];
+                float b = buf[i1];
+                float c = buf[i2];
+                float d = buf[i3];
+                float s = (a + b) + (c + d);
+                buf[i0] = s - 2.0f * d;
+                buf[i1] = s - 2.0f * c;
+                buf[i2] = s - 2.0f * b;
+                buf[i3] = s - 2.0f * a;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        uint half_g = group_size >> 1;
+        for (uint stride = 1; stride < group_size; stride <<= 1) {
+            uint mask = stride - 1;
+            for (uint p = tid; p < half_g; p += tg_size) {
+                uint b_idx = p / stride;
+                uint off = p & mask;
+                uint i0 = (b_idx * (stride << 1)) + off;
+                uint i1 = i0 + stride;
+                float a = buf[i0];
+                float b = buf[i1];
+                buf[i0] = a + b;
+                buf[i1] = a - b;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     float inv_sqrt = rsqrt(float(group_size));

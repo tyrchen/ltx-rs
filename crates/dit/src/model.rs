@@ -241,6 +241,7 @@ pub struct LtxDitModel {
 
     patchify_proj: LinearWeight,
     audio_patchify_proj: LinearWeight,
+    keyframes_abs_pos_embedding: Option<MetalBuffer>,
     proj_out: LinearWeight,
     audio_proj_out: LinearWeight,
     out_scale_shift_table: Vec<f32>,
@@ -336,6 +337,14 @@ impl LtxDitModel {
         let patchify_proj = reader.load_linear(&ctx, &format!("{root}patchify_proj"))?;
         let audio_patchify_proj =
             reader.load_linear(&ctx, &format!("{root}audio_patchify_proj"))?;
+        let kf_key = format!("{root}keyframes_abs_pos_embedding");
+        let keyframes_abs_pos_embedding = if reader.contains(&kf_key) {
+            let buf = reader.load_bf16_tensor(&ctx, &kf_key)?;
+            residency.add_buffer(&buf);
+            Some(buf)
+        } else {
+            None
+        };
         let proj_out = reader.load_linear(&ctx, &format!("{root}proj_out"))?;
         let audio_proj_out = reader.load_linear(&ctx, &format!("{root}audio_proj_out"))?;
         patchify_proj.add_to_residency(&mut residency);
@@ -458,6 +467,7 @@ impl LtxDitModel {
             audio_connector,
             patchify_proj,
             audio_patchify_proj,
+            keyframes_abs_pos_embedding,
             proj_out,
             audio_proj_out,
             out_scale_shift_table,
@@ -660,6 +670,17 @@ impl LtxDitModel {
                 vx.as_slice(),
                 v_tokens,
             )?;
+            if let Some(kf_emb) = &self.keyframes_abs_pos_embedding {
+                let first_frame_tokens = video_shape.height * video_shape.width;
+                self.ops.barrier(&b);
+                self.ops.add_broadcast_row(
+                    &b,
+                    vx.as_slice(),
+                    kf_emb.as_slice(),
+                    first_frame_tokens,
+                    v_dim,
+                )?;
+            }
             b.commit_and_wait()?;
         }
 
@@ -673,11 +694,13 @@ impl LtxDitModel {
             .first()
             .map_or(a_dim * 4, |b| b.audio_ff_in.out_features());
         let max_ctx_elems = text_len * v_dim * 2;
-        let arena_bytes = (v_tokens * (v_dim * 8 + v_ff * 2)
-            + a_tokens * (a_dim * 8 + a_ff * 2)
-            + max_ctx_elems * 3)
+        // One dual-stream block executes 6 attention modules (Video SA/CA, Audio SA/CA, A2V, V2A)
+        // plus 2 FFNs with ConvRot rotation buffers inside a single CommandBatch before arena.reset().
+        let arena_bytes = (v_tokens * (v_dim * 28 + v_ff * 4)
+            + a_tokens * (a_dim * 28 + a_ff * 4)
+            + max_ctx_elems * 10)
             * 2
-            + 8 * 1024 * 1024;
+            + 32 * 1024 * 1024;
         let arena = ScratchArena::new(&self.ctx, arena_bytes)?;
 
         // 4. Execute 48 dual-stream blocks (one command buffer per block -> GPU watchdog safe).
@@ -769,7 +792,7 @@ impl LtxDitModel {
                 false,
             )?;
             let v_ctx_mod = arena.alloc_elems::<bf16>(text_len * v_dim)?;
-            self.ops.rmsnorm_adaln(
+            self.ops.affine_mod(
                 &batch,
                 video_ctx.as_slice(),
                 v_k_scale.as_slice(),
@@ -777,8 +800,6 @@ impl LtxDitModel {
                 v_ctx_mod,
                 text_len,
                 v_dim,
-                eps,
-                false,
             )?;
             self.ops.barrier(&batch);
 
@@ -929,7 +950,7 @@ impl LtxDitModel {
                     false,
                 )?;
                 let a_ctx_mod = arena.alloc_elems::<bf16>(text_len * a_dim)?;
-                self.ops.rmsnorm_adaln(
+                self.ops.affine_mod(
                     &batch,
                     a_ctx_buf.as_slice(),
                     a_k_scale.as_slice(),
@@ -937,8 +958,6 @@ impl LtxDitModel {
                     a_ctx_mod,
                     text_len,
                     a_dim,
-                    eps,
-                    false,
                 )?;
                 self.ops.barrier(&batch);
                 blk.audio_attn2.forward(
@@ -1287,7 +1306,7 @@ impl LtxDitModel {
             arena.reset();
             let b = self.ctx.begin_batch()?;
             let norm_v = arena.alloc_elems::<bf16>(v_tokens * v_dim)?;
-            self.ops.rmsnorm_adaln(
+            self.ops.layernorm_adaln(
                 &b,
                 vx.as_slice(),
                 v_out_scale.as_slice(),
@@ -1296,7 +1315,6 @@ impl LtxDitModel {
                 v_tokens,
                 v_dim,
                 eps,
-                false,
             )?;
             self.ops.barrier(&b);
             self.ops.linear(
@@ -1325,7 +1343,7 @@ impl LtxDitModel {
                     a_dim,
                 )?;
                 let norm_a = arena.alloc_elems::<bf16>(a_tokens * a_dim)?;
-                self.ops.rmsnorm_adaln(
+                self.ops.layernorm_adaln(
                     &b,
                     ax_buf.as_slice(),
                     a_out_scale.as_slice(),
@@ -1334,7 +1352,6 @@ impl LtxDitModel {
                     a_tokens,
                     a_dim,
                     eps,
-                    false,
                 )?;
                 self.ops.barrier(&b);
                 self.ops.linear(

@@ -98,17 +98,23 @@ pub fn precompute_3d_split_rope(
 
     for (t, pos) in positions.iter().enumerate() {
         let row = t * half_dim;
-        // Pad leading dimensions with identity (cos=1, sin=0) matching LTX-2 convention.
-        for axis in 0..3 {
-            let frac = pos[axis] / max_pos[axis];
-            let scaled = 2.0_f64.mul_add(frac, -1.0);
-            let axis_off = row + pad + axis * n_freq;
-            for (k, &f) in freqs.iter().enumerate() {
-                let angle = scaled * f;
+        // Pad leading dimensions with identity (cos=1, sin=0) matching LTX-2 `split_freqs_cis`.
+        // Official LTX-2 `generate_freqs` computes:
+        //   `(indices * (fractional_positions.unsqueeze(-1) * 2 - 1)).transpose(-1, -2).flatten(2)`
+        // which interleaves `[t_k, h_k, w_k]` for each frequency index `k in 0..n_freq`.
+        let scaled = [
+            2.0_f64.mul_add(pos[0] / max_pos[0], -1.0),
+            2.0_f64.mul_add(pos[1] / max_pos[1], -1.0),
+            2.0_f64.mul_add(pos[2] / max_pos[2], -1.0),
+        ];
+        for (k, &f) in freqs.iter().enumerate() {
+            let base = row + pad + k * 3;
+            for axis in 0..3 {
+                let angle = scaled[axis] * f;
                 #[allow(clippy::cast_possible_truncation)]
                 {
-                    cos[axis_off + k] = angle.cos() as f32;
-                    sin[axis_off + k] = angle.sin() as f32;
+                    cos[base + axis] = angle.cos() as f32;
+                    sin[base + axis] = angle.sin() as f32;
                 }
             }
         }
