@@ -1,0 +1,261 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1540 1220" width="1540" height="1220">
+<defs>
+</defs>
+<rect width="1540" height="1220" fill="#ffffff"/>
+<text x="48.0" y="44.0" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="24" font-weight="700" fill="#0f172a">LTX-2.5 Three-Stage Pipeline &amp; Unified Memory Architecture</text>
+<path d="M48.0 53.0 L831.0 53.0" fill="none" stroke="#2563eb" stroke-width="2.4" stroke-linecap="round" opacity="0.65"/>
+<text x="48.0" y="73.0" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="13.5" fill="#64748b">Memory-Isolated Load/Drop vs. Adaptive Residency Cache · Zero-Sync Dual-Arena Metal 4 NAX</text>
+<rect x="48.0" y="154.0" width="1420.0" height="132.0" rx="14" fill="#f8fafc" fill-opacity="0.58"/>
+<path d="M62.0 154.0 L1454.0 154.0 Q1468.0 154.0 1468.0 168.0 L1468.0 272.0 Q1468.0 286.0 1454.0 286.0 L62.0 286.0 Q48.0 286.0 48.0 272.0 L48.0 168.0 Q48.0 154.0 62.0 154.0 Z" fill="none" stroke="#cbd5e1" stroke-width="1.7" stroke-opacity="0.35" stroke-linecap="round"/>
+<rect x="49.0" y="155.0" width="168.0" height="130.0" rx="12" fill="#cbd5e1" fill-opacity="0.07"/>
+<line x1="216.0" y1="164.0" x2="216.0" y2="276.0" stroke="#cbd5e1" stroke-width="1.2" stroke-opacity="0.35" stroke-dasharray="4 4"/>
+<g transform="translate(123.0,168.0) scale(0.75)" color="#cbd5e1"><polygon points="12,3 21,8 12,13 3,8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M3 12.5l9 5 9-5M3 17l9 5 9-5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="132.0" y="204.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="13" font-weight="700" fill="#1e293b">Stage A · Text</text>
+<text x="132.0" y="220.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="13" font-weight="700" fill="#1e293b">Conditioning</text>
+<text x="132.0" y="237.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="13" font-weight="700" fill="#1e293b">(~0.2 s)</text>
+<rect x="48.0" y="348.0" width="1420.0" height="132.0" rx="14" fill="#dbeafe" fill-opacity="0.58"/>
+<path d="M62.0 348.0 L1454.0 348.0 Q1468.0 348.0 1468.0 362.0 L1468.0 466.0 Q1468.0 480.0 1454.0 480.0 L62.0 480.0 Q48.0 480.0 48.0 466.0 L48.0 362.0 Q48.0 348.0 62.0 348.0 Z" fill="none" stroke="#2563eb" stroke-width="1.7" stroke-linecap="round"/>
+<rect x="49.0" y="349.0" width="168.0" height="130.0" rx="12" fill="#2563eb" fill-opacity="0.07"/>
+<line x1="216.0" y1="358.0" x2="216.0" y2="470.0" stroke="#2563eb" stroke-width="1.2" stroke-opacity="0.35" stroke-dasharray="4 4"/>
+<g transform="translate(123.0,362.0) scale(0.75)" color="#2563eb"><path d="M9 4a3.5 3.5 0 0 0-3.5 3.5c0 .7.2 1.3.5 1.8A3.2 3.2 0 0 0 4 12.3a3.2 3.2 0 0 0 2 3A3.5 3.5 0 0 0 9.5 20H11V4H9zM15 4a3.5 3.5 0 0 1 3.5 3.5c0 .7-.2 1.3-.5 1.8a3.2 3.2 0 0 1 2 3 3.2 3.2 0 0 1-2 3A3.5 3.5 0 0 1 14.5 20H13V4h2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></g>
+<text x="132.0" y="398.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="13" font-weight="700" fill="#1e3a8a">Stage B · 22B</text>
+<text x="132.0" y="414.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="13" font-weight="700" fill="#1e3a8a">Asymmetric</text>
+<text x="132.0" y="431.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="13" font-weight="700" fill="#1e3a8a">Dual-Stream DiT</text>
+<rect x="48.0" y="542.0" width="1420.0" height="132.0" rx="14" fill="#dcfce7" fill-opacity="0.58"/>
+<path d="M62.0 542.0 L1454.0 542.0 Q1468.0 542.0 1468.0 556.0 L1468.0 660.0 Q1468.0 674.0 1454.0 674.0 L62.0 674.0 Q48.0 674.0 48.0 660.0 L48.0 556.0 Q48.0 542.0 62.0 542.0 Z" fill="none" stroke="#16a34a" stroke-width="1.7" stroke-linecap="round"/>
+<rect x="49.0" y="543.0" width="168.0" height="130.0" rx="12" fill="#16a34a" fill-opacity="0.07"/>
+<line x1="216.0" y1="552.0" x2="216.0" y2="664.0" stroke="#16a34a" stroke-width="1.2" stroke-opacity="0.35" stroke-dasharray="4 4"/>
+<g transform="translate(123.0,556.0) scale(0.75)" color="#16a34a"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></g>
+<text x="132.0" y="592.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="13" font-weight="700" fill="#14532d">Stage C ·</text>
+<text x="132.0" y="608.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="13" font-weight="700" fill="#14532d">Streaming Decode</text>
+<text x="132.0" y="625.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="13" font-weight="700" fill="#14532d">&amp; Hardware Mux</text>
+<rect x="48.0" y="736.0" width="1420.0" height="156.0" rx="14" fill="#f3e8ff" fill-opacity="0.58"/>
+<path d="M62.0 736.0 L1454.0 736.0 Q1468.0 736.0 1468.0 750.0 L1468.0 878.0 Q1468.0 892.0 1454.0 892.0 L62.0 892.0 Q48.0 892.0 48.0 878.0 L48.0 750.0 Q48.0 736.0 62.0 736.0 Z" fill="none" stroke="#7c3aed" stroke-width="1.7" stroke-dasharray="8 6" stroke-linecap="round"/>
+<rect x="49.0" y="737.0" width="168.0" height="154.0" rx="12" fill="#7c3aed" fill-opacity="0.07"/>
+<line x1="216.0" y1="746.0" x2="216.0" y2="882.0" stroke="#7c3aed" stroke-width="1.2" stroke-opacity="0.35" stroke-dasharray="4 4"/>
+<g transform="translate(123.0,750.0) scale(0.75)" color="#7c3aed"><rect x="6" y="6" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><rect x="9.5" y="9.5" width="5" height="5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></g>
+<text x="132.0" y="798.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="13" font-weight="700" fill="#4c1d95">Unified Memory</text>
+<text x="132.0" y="814.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="13" font-weight="700" fill="#4c1d95">Residency</text>
+<text x="132.0" y="831.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="13" font-weight="700" fill="#4c1d95">Policies</text>
+<rect x="48.0" y="954.0" width="1420.0" height="140.0" rx="14" fill="#fef3c7" fill-opacity="0.58"/>
+<path d="M62.0 954.0 L1454.0 954.0 Q1468.0 954.0 1468.0 968.0 L1468.0 1080.0 Q1468.0 1094.0 1454.0 1094.0 L62.0 1094.0 Q48.0 1094.0 48.0 1080.0 L48.0 968.0 Q48.0 954.0 62.0 954.0 Z" fill="none" stroke="#d97706" stroke-width="1.7" stroke-opacity="0.35" stroke-linecap="round"/>
+<rect x="49.0" y="955.0" width="168.0" height="138.0" rx="12" fill="#d97706" fill-opacity="0.07"/>
+<line x1="216.0" y1="964.0" x2="216.0" y2="1084.0" stroke="#d97706" stroke-width="1.2" stroke-opacity="0.35" stroke-dasharray="4 4"/>
+<g transform="translate(123.0,968.0) scale(0.75)" color="#d97706"><rect x="6" y="6" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><rect x="9.5" y="9.5" width="5" height="5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></g>
+<text x="132.0" y="1000.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="13" font-weight="700" fill="#78350f">Metal 4.0 NAX /</text>
+<text x="132.0" y="1016.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="13" font-weight="700" fill="#78350f">Metal 3.1</text>
+<text x="132.0" y="1033.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="13" font-weight="700" fill="#78350f">Compute</text>
+<text x="132.0" y="1049.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="13" font-weight="700" fill="#78350f">Primitives</text>
+<path d="M496.0 220.0 L624.0 220.0" fill="none" stroke="#475569" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M614.2 225.1 L624.0 220.0 M614.2 214.9 L624.0 220.0" fill="none" stroke="#475569" stroke-width="2" stroke-linecap="round"/>
+<path d="M928.0 206.7 L1112.0 206.7" fill="none" stroke="#475569" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M1102.2 211.7 L1112.0 206.7 M1102.2 201.6 L1112.0 206.7" fill="none" stroke="#475569" stroke-width="2" stroke-linecap="round"/>
+<path d="M1112.0 233.3 L1112.0 161.0 Q1112.0 152.0 1103.0 152.0 L573.0 152.0 Q564.0 152.0 564.0 161.0 L564.0 399.3" fill="none" stroke="#2563eb" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M558.9 389.6 L564.0 399.3 M569.1 389.6 L564.0 399.3" fill="none" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<path d="M564.0 428.7 L724.0 428.7" fill="none" stroke="#2563eb" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M714.2 433.7 L724.0 428.7 M714.2 423.6 L724.0 428.7" fill="none" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<path d="M1012.0 392.0 L1172.0 392.0" fill="none" stroke="#2563eb" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M1162.2 397.1 L1172.0 392.0 M1162.2 386.9 L1172.0 392.0" fill="none" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<path d="M390.5 458.0 L390.5 564.0" fill="none" stroke="#16a34a" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="8 6"/>
+<path d="M385.4 554.2 L390.5 564.0 M395.6 554.2 L390.5 564.0" fill="none" stroke="#16a34a" stroke-width="2" stroke-linecap="round"/>
+<path d="M1172.0 414.0 L1065.0 414.0 Q1056.0 414.0 1056.0 423.0 L1056.0 584.3 Q1056.0 593.3 1047.0 593.3 L940.0 593.3" fill="none" stroke="#16a34a" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M949.8 588.3 L940.0 593.3 M949.8 598.4 L940.0 593.3" fill="none" stroke="#16a34a" stroke-width="2" stroke-linecap="round"/>
+<path d="M1172.0 436.0 L1163.9 436.0 Q1158.0 436.0 1158.0 441.9 L1158.0 541.0 Q1158.0 550.0 1149.0 550.0 L587.0 550.0 Q578.0 550.0 578.0 559.0 L578.0 602.1 Q578.0 608.0 572.1 608.0 L564.0 608.0" fill="none" stroke="#16a34a" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M573.8 602.9 L564.0 608.0 M573.8 613.1 L564.0 608.0" fill="none" stroke="#16a34a" stroke-width="2" stroke-linecap="round"/>
+<path d="M940.0 622.7 L1102.8 622.7" fill="none" stroke="#16a34a" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M1093.0 627.7 L1102.8 622.7 M1093.0 617.6 L1102.8 622.7" fill="none" stroke="#16a34a" stroke-width="2" stroke-linecap="round"/>
+<path d="M473.3 652.0 L473.3 667.0 Q473.3 676.0 482.3 676.0 L1243.0 676.0 Q1252.0 676.0 1252.0 667.0 L1252.0 648.0" fill="none" stroke="#16a34a" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M1257.1 657.8 L1252.0 648.0 M1246.9 657.8 L1252.0 648.0" fill="none" stroke="#16a34a" stroke-width="2" stroke-linecap="round"/>
+<path d="M382.7 652.0 L382.7 758.0" fill="none" stroke="#475569" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2.5 5"/>
+<path d="M377.6 748.2 L382.7 758.0 M387.7 748.2 L382.7 758.0" fill="none" stroke="#475569" stroke-width="2" stroke-linecap="round"/>
+<path d="M746.1 652.0 L746.1 758.0" fill="none" stroke="#475569" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2.5 5"/>
+<path d="M741.0 748.2 L746.1 758.0 M751.2 748.2 L746.1 758.0" fill="none" stroke="#475569" stroke-width="2" stroke-linecap="round"/>
+<path d="M1404.0 608.0 L1419.0 608.0 Q1428.0 608.0 1428.0 617.0 L1428.0 805.0 Q1428.0 814.0 1419.0 814.0 L1300.0 814.0" fill="none" stroke="#475569" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2.5 5"/>
+<path d="M1309.8 808.9 L1300.0 814.0 M1309.8 819.1 L1300.0 814.0" fill="none" stroke="#475569" stroke-width="2" stroke-linecap="round"/>
+<path d="M428.0 870.0 L428.0 980.0" fill="none" stroke="#475569" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="8 6"/>
+<path d="M422.9 970.2 L428.0 980.0 M433.1 970.2 L428.0 980.0" fill="none" stroke="#475569" stroke-width="2" stroke-linecap="round"/>
+<path d="M729.8 870.0 L729.8 976.0" fill="none" stroke="#475569" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="8 6"/>
+<path d="M724.7 966.2 L729.8 976.0 M734.9 966.2 L729.8 976.0" fill="none" stroke="#475569" stroke-width="2" stroke-linecap="round"/>
+<path d="M1097.9 870.0 L1097.9 976.0" fill="none" stroke="#475569" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="8 6"/>
+<path d="M1092.8 966.2 L1097.9 976.0 M1103.0 966.2 L1097.9 976.0" fill="none" stroke="#475569" stroke-width="2" stroke-linecap="round"/>
+<rect x="240.0" y="183.0" width="256.0" height="80.0" rx="40.0" fill="#334155" fill-opacity="0.06"/>
+<rect x="240.0" y="180.0" width="256.0" height="80.0" rx="40.0" fill="#ffffff"/>
+<rect x="240.0" y="180.0" width="256.0" height="80.0" rx="40.0" fill="none" stroke="#334155" stroke-width="1.6"/>
+<g transform="translate(254.0,211.0) scale(0.78)" color="#334155"><polygon points="12,3 21,8 12,13 3,8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M3 12.5l9 5 9-5M3 17l9 5 9-5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="375.0" y="213.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="15.5" font-weight="700" fill="#1e293b">Embedded Tokenizer</text>
+<text x="375.0" y="237.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="12" fill="#64748b">Gemma 4 vocab · left-pad</text>
+<rect x="624.0" y="179.0" width="304.0" height="88.0" rx="12.0" fill="#7c3aed" fill-opacity="0.06"/>
+<rect x="624.0" y="176.0" width="304.0" height="88.0" rx="12.0" fill="#f3e8ff"/>
+<rect x="624.0" y="176.0" width="304.0" height="88.0" rx="12.0" fill="none" stroke="#7c3aed" stroke-width="1.6"/>
+<g transform="translate(638.0,211.0) scale(0.78)" color="#7c3aed"><path d="M9 4a3.5 3.5 0 0 0-3.5 3.5c0 .7.2 1.3.5 1.8A3.2 3.2 0 0 0 4 12.3a3.2 3.2 0 0 0 2 3A3.5 3.5 0 0 0 9.5 20H11V4H9zM15 4a3.5 3.5 0 0 1 3.5 3.5c0 .7-.2 1.3-.5 1.8a3.2 3.2 0 0 1 2 3 3.2 3.2 0 0 1-2 3A3.5 3.5 0 0 1 14.5 20H13V4h2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></g>
+<text x="783.0" y="213.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="15.5" font-weight="700" fill="#4c1d95">Gemma 4 12B (Prefix-Trim)</text>
+<text x="783.0" y="237.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="12" fill="#64748b">Real prefix only · 15.5x faster</text>
+<rect x="868.0" y="165.5" width="50.0" height="21.0" rx="10" fill="#7c3aed"/>
+<text x="893.0" y="179.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">0.2 s</text>
+<rect x="1112.0" y="183.0" width="224.0" height="80.0" rx="12.0" fill="#334155" fill-opacity="0.06"/>
+<rect x="1112.0" y="180.0" width="224.0" height="80.0" rx="12.0" fill="#ffffff"/>
+<rect x="1112.0" y="180.0" width="224.0" height="80.0" rx="12.0" fill="none" stroke="#334155" stroke-width="1.6"/>
+<text x="1224.0" y="213.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="15.5" font-weight="700" fill="#1e293b">FeatureExtractorV2</text>
+<text x="1224.0" y="237.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="12" fill="#64748b">256 / 512 / 1024 ctx tokens</text>
+<rect x="292.0" y="373.0" width="272.0" height="88.0" rx="12.0" fill="#2563eb" fill-opacity="0.06"/>
+<rect x="292.0" y="370.0" width="272.0" height="88.0" rx="12.0" fill="#dbeafe"/>
+<rect x="292.0" y="370.0" width="272.0" height="88.0" rx="12.0" fill="none" stroke="#2563eb" stroke-width="1.6"/>
+<g transform="translate(306.0,405.0) scale(0.78)" color="#2563eb"><path d="M9 4a3.5 3.5 0 0 0-3.5 3.5c0 .7.2 1.3.5 1.8A3.2 3.2 0 0 0 4 12.3a3.2 3.2 0 0 0 2 3A3.5 3.5 0 0 0 9.5 20H11V4H9zM15 4a3.5 3.5 0 0 1 3.5 3.5c0 .7-.2 1.3-.5 1.8a3.2 3.2 0 0 1 2 3 3.2 3.2 0 0 1-2 3A3.5 3.5 0 0 1 14.5 20H13V4h2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></g>
+<text x="435.0" y="407.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="15.5" font-weight="700" fill="#1e3a8a">Stage-1 Distilled DiT</text>
+<text x="435.0" y="431.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="12" fill="#64748b">8x Euler SDE · 48L Dual-Arena</text>
+<rect x="504.0" y="359.5" width="50.0" height="21.0" rx="10" fill="#2563eb"/>
+<text x="529.0" y="373.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">6.6 s</text>
+<rect x="724.0" y="373.0" width="288.0" height="88.0" rx="12.0" fill="#7c3aed" fill-opacity="0.06"/>
+<rect x="724.0" y="370.0" width="288.0" height="88.0" rx="12.0" fill="#f3e8ff"/>
+<rect x="724.0" y="370.0" width="288.0" height="88.0" rx="12.0" fill="none" stroke="#7c3aed" stroke-width="1.6"/>
+<g transform="translate(738.0,405.0) scale(0.78)" color="#7c3aed"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></g>
+<text x="875.0" y="407.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="15.5" font-weight="700" fill="#4c1d95">Spatial Upscaler x2</text>
+<text x="875.0" y="431.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="12" fill="#64748b">BF16 3D Latent 2x · per-ch stats</text>
+<rect x="952.0" y="359.5" width="50.0" height="21.0" rx="10" fill="#7c3aed"/>
+<text x="977.0" y="373.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">1.4 s</text>
+<rect x="1172.0" y="373.0" width="272.0" height="88.0" rx="12.0" fill="#2563eb" fill-opacity="0.06"/>
+<rect x="1172.0" y="370.0" width="272.0" height="88.0" rx="12.0" fill="#dbeafe"/>
+<rect x="1172.0" y="370.0" width="272.0" height="88.0" rx="12.0" fill="none" stroke="#2563eb" stroke-width="1.6"/>
+<g transform="translate(1186.0,405.0) scale(0.78)" color="#2563eb"><path d="M9 4a3.5 3.5 0 0 0-3.5 3.5c0 .7.2 1.3.5 1.8A3.2 3.2 0 0 0 4 12.3a3.2 3.2 0 0 0 2 3A3.5 3.5 0 0 0 9.5 20H11V4H9zM15 4a3.5 3.5 0 0 1 3.5 3.5c0 .7-.2 1.3-.5 1.8a3.2 3.2 0 0 1 2 3 3.2 3.2 0 0 1-2 3A3.5 3.5 0 0 1 14.5 20H13V4h2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></g>
+<text x="1315.0" y="407.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="15.5" font-weight="700" fill="#1e3a8a">Stage-2 Refinement DiT</text>
+<text x="1315.0" y="431.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="12" fill="#64748b">2-step TDP or 3-step Cinema</text>
+<rect x="1384.0" y="359.5" width="50.0" height="21.0" rx="10" fill="#2563eb"/>
+<text x="1409.0" y="373.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">3.8 s</text>
+<rect x="292.0" y="567.0" width="272.0" height="88.0" rx="12.0" fill="#16a34a" fill-opacity="0.06"/>
+<rect x="292.0" y="564.0" width="272.0" height="88.0" rx="12.0" fill="#dcfce7"/>
+<rect x="292.0" y="564.0" width="272.0" height="88.0" rx="12.0" fill="none" stroke="#16a34a" stroke-width="1.6"/>
+<g transform="translate(306.0,599.0) scale(0.78)" color="#16a34a"><rect x="6" y="6" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><rect x="9.5" y="9.5" width="5" height="5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></g>
+<text x="435.0" y="601.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="15.5" font-weight="700" fill="#14532d">NHWC Video VAE</text>
+<text x="435.0" y="625.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="12" fill="#64748b">Chunked im2col + NAX · 21.8x</text>
+<rect x="504.0" y="553.5" width="50.0" height="21.0" rx="10" fill="#16a34a"/>
+<text x="529.0" y="567.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">1.7 s</text>
+<rect x="652.0" y="567.0" width="288.0" height="88.0" rx="12.0" fill="#16a34a" fill-opacity="0.06"/>
+<rect x="652.0" y="564.0" width="288.0" height="88.0" rx="12.0" fill="#dcfce7"/>
+<rect x="652.0" y="564.0" width="288.0" height="88.0" rx="12.0" fill="none" stroke="#16a34a" stroke-width="1.6"/>
+<g transform="translate(666.0,599.0) scale(0.78)" color="#16a34a"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></g>
+<text x="803.0" y="601.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="15.5" font-weight="700" fill="#14532d">Audio VAE + BigVGAN v2</text>
+<text x="803.0" y="625.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="12" fill="#64748b">Causal 2D -&gt; 48 kHz Stereo</text>
+<rect x="880.0" y="553.5" width="50.0" height="21.0" rx="10" fill="#16a34a"/>
+<text x="905.0" y="567.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">0.6 s</text>
+<rect x="1100.0" y="571.0" width="304.0" height="80.0" rx="40.0" fill="#16a34a" fill-opacity="0.06"/>
+<rect x="1100.0" y="568.0" width="304.0" height="80.0" rx="40.0" fill="#dcfce7"/>
+<rect x="1100.0" y="568.0" width="304.0" height="80.0" rx="40.0" fill="none" stroke="#16a34a" stroke-width="1.6"/>
+<g transform="translate(1114.0,599.0) scale(0.78)" color="#16a34a"><rect x="4" y="4" width="16" height="6" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/><rect x="4" y="14" width="16" height="6" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="8" cy="7" r="1" fill="currentColor"/><circle cx="8" cy="17" r="1" fill="currentColor"/></g>
+<text x="1259.0" y="601.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="15.5" font-weight="700" fill="#14532d">Streaming MP4 Muxer</text>
+<text x="1259.0" y="625.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="12" fill="#64748b">Temporal overlap -&gt; VideoToolbox</text>
+<rect x="292.0" y="769.0" width="272.0" height="90.0" fill="#ffffff"/>
+<ellipse cx="428.0" cy="859.0" rx="136.0" ry="11.0" fill="#ffffff"/>
+<ellipse cx="428.0" cy="769.0" rx="136.0" ry="11.0" fill="#ffffff"/>
+<path d="M564.0 769.0 Q564.0 769.0 560.7 770.7 Q557.3 772.4 547.7 773.9 Q538.0 775.5 523.0 776.7 Q507.9 777.9 489.0 778.7 Q470.0 779.5 449.0 779.7 Q428.0 780.0 407.0 779.7 Q386.0 779.5 367.0 778.7 Q348.1 777.9 333.0 776.7 Q318.0 775.5 308.3 773.9 Q298.7 772.4 295.3 770.7 Q292.0 769.0 295.3 767.3 Q298.7 765.6 308.3 764.1 Q318.0 762.5 333.0 761.3 Q348.1 760.1 367.0 759.3 Q386.0 758.5 407.0 758.3 Q428.0 758.0 449.0 758.3 Q470.0 758.5 489.0 759.3 Q507.9 760.1 523.0 761.3 Q538.0 762.5 547.7 764.1 Q557.3 765.6 560.7 767.3 L564.0 769.0" fill="none" stroke="#334155" stroke-width="1.9" stroke-linecap="round"/>
+<path d="M564.0 859.0 Q564.0 859.0 560.7 860.7 Q557.3 862.4 547.7 863.9 Q538.0 865.5 523.0 866.7 Q507.9 867.9 489.0 868.7 Q470.0 869.5 449.0 869.7 Q428.0 870.0 407.0 869.7 Q386.0 869.5 367.0 868.7 Q348.1 867.9 333.0 866.7 Q318.0 865.5 308.3 863.9 Q298.7 862.4 295.3 860.7 Q292.0 859.0 295.3 857.3 Q298.7 855.6 308.3 854.1 Q318.0 852.5 333.0 851.3 Q348.1 850.1 367.0 849.3 Q386.0 848.5 407.0 848.3 Q428.0 848.0 449.0 848.3 Q470.0 848.5 489.0 849.3 Q507.9 850.1 523.0 851.3 Q538.0 852.5 547.7 854.1 Q557.3 855.6 560.7 857.3 L564.0 859.0" fill="none" stroke="#334155" stroke-width="1.9" stroke-linecap="round"/>
+<path d="M292.0 769.0 L292.0 859.0" fill="none" stroke="#334155" stroke-width="1.9" stroke-linecap="round"/>
+<path d="M564.0 769.0 L564.0 859.0" fill="none" stroke="#334155" stroke-width="1.9" stroke-linecap="round"/>
+<g transform="translate(306.0,805.0) scale(0.78)" color="#334155"><ellipse cx="12" cy="6" rx="7" ry="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6" fill="none" stroke="currentColor" stroke-width="2"/><path d="M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3" fill="none" stroke="currentColor" stroke-width="2"/></g>
+<text x="435.0" y="807.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="15.5" font-weight="700" fill="#1e293b">ResidencyPolicy::None</text>
+<text x="435.0" y="831.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="12" fill="#64748b">CLI default · Load -&gt; Drop</text>
+<rect x="476.8" y="747.5" width="77.2" height="21.0" rx="10" fill="#e2e8f0"/>
+<text x="515.4" y="761.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="10.5" font-weight="700" fill="#1e293b">&lt;= 22 GiB</text>
+<rect x="644.0" y="769.0" width="304.0" height="90.0" fill="#f3e8ff"/>
+<ellipse cx="796.0" cy="859.0" rx="152.0" ry="11.0" fill="#f3e8ff"/>
+<ellipse cx="796.0" cy="769.0" rx="152.0" ry="11.0" fill="#f3e8ff"/>
+<path d="M948.0 769.0 Q948.0 769.0 944.3 770.7 Q940.6 772.4 929.8 773.9 Q919.0 775.5 902.2 776.7 Q885.3 777.9 864.2 778.7 Q843.0 779.5 819.5 779.7 Q796.0 780.0 772.5 779.7 Q749.0 779.5 727.8 778.7 Q706.7 777.9 689.8 776.7 Q673.0 775.5 662.2 773.9 Q651.4 772.4 647.7 770.7 Q644.0 769.0 647.7 767.3 Q651.4 765.6 662.2 764.1 Q673.0 762.5 689.8 761.3 Q706.7 760.1 727.8 759.3 Q749.0 758.5 772.5 758.3 Q796.0 758.0 819.5 758.3 Q843.0 758.5 864.2 759.3 Q885.3 760.1 902.2 761.3 Q919.0 762.5 929.8 764.1 Q940.6 765.6 944.3 767.3 L948.0 769.0" fill="none" stroke="#7c3aed" stroke-width="1.9" stroke-linecap="round"/>
+<path d="M948.0 859.0 Q948.0 859.0 944.3 860.7 Q940.6 862.4 929.8 863.9 Q919.0 865.5 902.2 866.7 Q885.3 867.9 864.2 868.7 Q843.0 869.5 819.5 869.7 Q796.0 870.0 772.5 869.7 Q749.0 869.5 727.8 868.7 Q706.7 867.9 689.8 866.7 Q673.0 865.5 662.2 863.9 Q651.4 862.4 647.7 860.7 Q644.0 859.0 647.7 857.3 Q651.4 855.6 662.2 854.1 Q673.0 852.5 689.8 851.3 Q706.7 850.1 727.8 849.3 Q749.0 848.5 772.5 848.3 Q796.0 848.0 819.5 848.3 Q843.0 848.5 864.2 849.3 Q885.3 850.1 902.2 851.3 Q919.0 852.5 929.8 854.1 Q940.6 855.6 944.3 857.3 L948.0 859.0" fill="none" stroke="#7c3aed" stroke-width="1.9" stroke-linecap="round"/>
+<path d="M644.0 769.0 L644.0 859.0" fill="none" stroke="#7c3aed" stroke-width="1.9" stroke-linecap="round"/>
+<path d="M948.0 769.0 L948.0 859.0" fill="none" stroke="#7c3aed" stroke-width="1.9" stroke-linecap="round"/>
+<g transform="translate(658.0,805.0) scale(0.78)" color="#7c3aed"><ellipse cx="12" cy="6" rx="7" ry="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6" fill="none" stroke="currentColor" stroke-width="2"/><path d="M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3" fill="none" stroke="currentColor" stroke-width="2"/></g>
+<text x="803.0" y="807.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="15.5" font-weight="700" fill="#4c1d95">ResidencyPolicy::DitAndVae</text>
+<text x="803.0" y="831.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="12" fill="#64748b">32-48 GB Mac · Hot DiT+VAE</text>
+<rect x="860.8" y="747.5" width="77.2" height="21.0" rx="10" fill="#7c3aed"/>
+<text x="899.4" y="761.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">~22.3 GiB</text>
+<rect x="1012.0" y="769.0" width="288.0" height="90.0" fill="#fef3c7"/>
+<ellipse cx="1156.0" cy="859.0" rx="144.0" ry="11.0" fill="#fef3c7"/>
+<ellipse cx="1156.0" cy="769.0" rx="144.0" ry="11.0" fill="#fef3c7"/>
+<path d="M1300.0 769.0 Q1300.0 769.0 1296.5 770.7 Q1293.0 772.4 1282.7 773.9 Q1272.5 775.5 1256.6 776.7 Q1240.6 777.9 1220.6 778.7 Q1200.5 779.5 1178.2 779.7 Q1156.0 780.0 1133.8 779.7 Q1111.5 779.5 1091.4 778.7 Q1071.4 777.9 1055.4 776.7 Q1039.5 775.5 1029.3 773.9 Q1019.0 772.4 1015.5 770.7 Q1012.0 769.0 1015.5 767.3 Q1019.0 765.6 1029.3 764.1 Q1039.5 762.5 1055.4 761.3 Q1071.4 760.1 1091.4 759.3 Q1111.5 758.5 1133.8 758.3 Q1156.0 758.0 1178.2 758.3 Q1200.5 758.5 1220.6 759.3 Q1240.6 760.1 1256.6 761.3 Q1272.5 762.5 1282.7 764.1 Q1293.0 765.6 1296.5 767.3 L1300.0 769.0" fill="none" stroke="#d97706" stroke-width="1.9" stroke-linecap="round"/>
+<path d="M1300.0 859.0 Q1300.0 859.0 1296.5 860.7 Q1293.0 862.4 1282.7 863.9 Q1272.5 865.5 1256.6 866.7 Q1240.6 867.9 1220.6 868.7 Q1200.5 869.5 1178.2 869.7 Q1156.0 870.0 1133.8 869.7 Q1111.5 869.5 1091.4 868.7 Q1071.4 867.9 1055.4 866.7 Q1039.5 865.5 1029.3 863.9 Q1019.0 862.4 1015.5 860.7 Q1012.0 859.0 1015.5 857.3 Q1019.0 855.6 1029.3 854.1 Q1039.5 852.5 1055.4 851.3 Q1071.4 850.1 1091.4 849.3 Q1111.5 848.5 1133.8 848.3 Q1156.0 848.0 1178.2 848.3 Q1200.5 848.5 1220.6 849.3 Q1240.6 850.1 1256.6 851.3 Q1272.5 852.5 1282.7 854.1 Q1293.0 855.6 1296.5 857.3 L1300.0 859.0" fill="none" stroke="#d97706" stroke-width="1.9" stroke-linecap="round"/>
+<path d="M1012.0 769.0 L1012.0 859.0" fill="none" stroke="#d97706" stroke-width="1.9" stroke-linecap="round"/>
+<path d="M1300.0 769.0 L1300.0 859.0" fill="none" stroke="#d97706" stroke-width="1.9" stroke-linecap="round"/>
+<g transform="translate(1026.0,805.0) scale(0.78)" color="#d97706"><path d="M7 18h10a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.2 8.5 3.8 3.8 0 0 0 7 18z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></g>
+<text x="1163.0" y="807.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="15.5" font-weight="700" fill="#78350f">ResidencyPolicy::All</text>
+<text x="1163.0" y="831.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="12" fill="#64748b">64 GB+ Studio · 15m auto-evict</text>
+<rect x="1212.8" y="747.5" width="77.2" height="21.0" rx="10" fill="#d97706"/>
+<text x="1251.4" y="761.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">~37.4 GiB</text>
+<polygon points="312.8,980.0 543.2,980.0 588.0,1024.0 543.2,1068.0 312.8,1068.0 268.0,1024.0" fill="#fef3c7"/>
+<path d="M312.8 980.0 L534.2 980.0 Q543.2 980.0 549.6 986.3 L581.6 1017.7 Q588.0 1024.0 581.6 1030.3 L549.6 1061.7 Q543.2 1068.0 534.2 1068.0 L321.8 1068.0 Q312.8 1068.0 306.4 1061.7 L274.4 1030.3 Q268.0 1024.0 274.4 1017.7 L312.8 980.0" fill="none" stroke="#d97706" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+<g transform="translate(282.0,1015.0) scale(0.78)" color="#d97706"><rect x="6" y="6" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><rect x="9.5" y="9.5" width="5" height="5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></g>
+<text x="435.0" y="1017.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="15.5" font-weight="700" fill="#78350f">Regular Hadamard H4</text>
+<text x="435.0" y="1041.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="12" fill="#64748b">H4^kron4 / sqrt(G) + Fused GELU</text>
+<polygon points="692.3,976.0 899.7,976.0 940.0,1024.0 899.7,1072.0 692.3,1072.0 652.0,1024.0" fill="#fef3c7"/>
+<path d="M692.3 976.0 L890.7 976.0 Q899.7 976.0 905.5 982.9 L934.2 1017.1 Q940.0 1024.0 934.2 1030.9 L905.5 1065.1 Q899.7 1072.0 890.7 1072.0 L701.3 1072.0 Q692.3 1072.0 686.5 1065.1 L657.8 1030.9 Q652.0 1024.0 657.8 1017.1 L692.3 976.0" fill="none" stroke="#d97706" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+<g transform="translate(666.0,1015.0) scale(0.78)" color="#d97706"><rect x="6" y="6" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><rect x="9.5" y="9.5" width="5" height="5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></g>
+<text x="803.0" y="1017.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="15.5" font-weight="700" fill="#78350f">NAX matmul2d GEMM</text>
+<text x="803.0" y="1041.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="12" fill="#64748b">Direct-device BF16 x INT8</text>
+<rect x="832.4" y="965.5" width="97.6" height="21.0" rx="10" fill="#d97706"/>
+<text x="881.2" y="979.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">30.63 TFLOPS</text>
+<polygon points="1046.6,976.0 1265.4,976.0 1308.0,1024.0 1265.4,1072.0 1046.6,1072.0 1004.0,1024.0" fill="#fef3c7"/>
+<path d="M1046.6 976.0 L1256.4 976.0 Q1265.4 976.0 1271.4 982.7 L1302.0 1017.3 Q1308.0 1024.0 1302.0 1030.7 L1271.4 1065.3 Q1265.4 1072.0 1256.4 1072.0 L1055.6 1072.0 Q1046.6 1072.0 1040.6 1065.3 L1010.0 1030.7 Q1004.0 1024.0 1010.0 1017.3 L1046.6 976.0" fill="none" stroke="#d97706" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+<g transform="translate(1018.0,1015.0) scale(0.78)" color="#d97706"><rect x="6" y="6" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><rect x="9.5" y="9.5" width="5" height="5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></g>
+<text x="1163.0" y="1017.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="15.5" font-weight="700" fill="#78350f">Register FlashSDPA</text>
+<text x="1163.0" y="1041.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="12" fill="#64748b">BQ=32 / BK=32 · 3D/1D RoPE</text>
+<rect x="1207.2" y="965.5" width="90.8" height="21.0" rx="10" fill="#d97706"/>
+<text x="1252.6" y="979.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">2.97 TFLOPS</text>
+<rect x="517.5" y="206.5" width="84.9" height="21" rx="6" fill="#ffffff" fill-opacity="0.94"/>
+<rect x="522.5" y="209.0" width="18.5" height="16" rx="8" fill="#475569"/>
+<text x="531.8" y="220.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">1</text>
+<text x="572.2" y="221.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11.5" font-weight="600" fill="#475569">tokens</text>
+<rect x="951.6" y="193.2" width="136.7" height="21" rx="6" fill="#ffffff" fill-opacity="0.94"/>
+<rect x="956.6" y="195.7" width="18.5" height="16" rx="8" fill="#475569"/>
+<text x="965.9" y="207.2" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">2</text>
+<text x="1032.2" y="207.7" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11.5" font-weight="600" fill="#475569">hidden states</text>
+<rect x="700.3" y="138.5" width="121.9" height="21" rx="6" fill="#ffffff" fill-opacity="0.94"/>
+<rect x="705.3" y="141.0" width="18.5" height="16" rx="8" fill="#2563eb"/>
+<text x="714.6" y="152.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">3</text>
+<text x="773.5" y="153.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11.5" font-weight="600" fill="#2563eb">text embeds</text>
+<rect x="586.8" y="415.2" width="114.5" height="21" rx="6" fill="#ffffff" fill-opacity="0.94"/>
+<rect x="591.8" y="417.7" width="18.5" height="16" rx="8" fill="#2563eb"/>
+<text x="601.0" y="429.2" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">4</text>
+<text x="656.2" y="429.7" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11.5" font-weight="600" fill="#2563eb">S1 latents</text>
+<rect x="1034.8" y="378.5" width="114.5" height="21" rx="6" fill="#ffffff" fill-opacity="0.94"/>
+<rect x="1039.8" y="381.0" width="18.5" height="16" rx="8" fill="#2563eb"/>
+<text x="1049.0" y="392.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">5</text>
+<text x="1104.2" y="393.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11.5" font-weight="600" fill="#2563eb">2x latents</text>
+<rect x="327.0" y="497.5" width="127.0" height="21" rx="6" fill="#ffffff" fill-opacity="0.94"/>
+<text x="390.5" y="512.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11.5" font-weight="600" fill="#16a34a">1-stage (Draft)</text>
+<rect x="988.1" y="490.2" width="135.8" height="21" rx="6" fill="#ffffff" fill-opacity="0.94"/>
+<rect x="993.1" y="492.7" width="25.0" height="16" rx="8" fill="#16a34a"/>
+<text x="1005.6" y="504.2" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">6a</text>
+<text x="1071.5" y="504.7" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11.5" font-weight="600" fill="#16a34a">audio latent</text>
+<rect x="945.1" y="536.5" width="135.8" height="21" rx="6" fill="#ffffff" fill-opacity="0.94"/>
+<rect x="950.1" y="539.0" width="25.0" height="16" rx="8" fill="#16a34a"/>
+<text x="962.6" y="550.5" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">6b</text>
+<text x="1028.5" y="551.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11.5" font-weight="600" fill="#16a34a">video latent</text>
+<rect x="964.1" y="609.2" width="114.5" height="21" rx="6" fill="#ffffff" fill-opacity="0.94"/>
+<rect x="969.1" y="611.7" width="18.5" height="16" rx="8" fill="#16a34a"/>
+<text x="978.4" y="623.2" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">7</text>
+<text x="1033.6" y="623.7" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11.5" font-weight="600" fill="#16a34a">48 kHz WAV</text>
+<rect x="810.3" y="662.5" width="104.8" height="21" rx="6" fill="#ffffff" fill-opacity="0.94"/>
+<text x="862.7" y="677.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11.5" font-weight="600" fill="#16a34a">RGB24 stream</text>
+<rect x="334.0" y="691.5" width="97.4" height="21" rx="6" fill="#ffffff" fill-opacity="0.94"/>
+<text x="382.7" y="706.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11.5" font-weight="600" fill="#475569">strict peak</text>
+<rect x="693.7" y="691.5" width="104.8" height="21" rx="6" fill="#ffffff" fill-opacity="0.94"/>
+<text x="746.1" y="706.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11.5" font-weight="600" fill="#475569">mid-RAM tier</text>
+<rect x="1353.4" y="697.5" width="149.2" height="21" rx="6" fill="#ffffff" fill-opacity="0.94"/>
+<text x="1428.0" y="712.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11.5" font-weight="600" fill="#475569">zero-reload 14.3 s</text>
+<rect x="375.6" y="911.5" width="104.8" height="21" rx="6" fill="#ffffff" fill-opacity="0.94"/>
+<text x="428.0" y="926.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11.5" font-weight="600" fill="#475569">.comfy_quant</text>
+<rect x="684.8" y="909.5" width="90.0" height="21" rx="6" fill="#ffffff" fill-opacity="0.94"/>
+<text x="729.8" y="924.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11.5" font-weight="600" fill="#475569">Dual-Arena</text>
+<rect x="1034.4" y="909.5" width="127.0" height="21" rx="6" fill="#ffffff" fill-opacity="0.94"/>
+<text x="1097.9" y="924.0" text-anchor="middle" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11.5" font-weight="600" fill="#475569">MTLResidencySet</text>
+<rect x="746.2" y="1116.0" width="745.8" height="56.0" rx="10" fill="#ffffff" fill-opacity="0.92"/>
+<path d="M756.2 1116.0 L1482.0 1116.0 Q1492.0 1116.0 1492.0 1126.0 L1492.0 1162.0 Q1492.0 1172.0 1482.0 1172.0 L756.2 1172.0 Q746.2 1172.0 746.2 1162.0 L746.2 1126.0 Q746.2 1116.0 756.2 1116.0 Z" fill="none" stroke="#cbd5e1" stroke-width="1.3" stroke-opacity="0.65"/>
+<text x="758.2" y="1134.0" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11" font-weight="700" fill="#64748b">Legend</text>
+<line x1="760.2" y1="1150.0" x2="784.2" y2="1150.0" stroke="#2563eb" stroke-width="2.1"/>
+<path d="M780.2 1146.5 L785.2 1150.0 L780.2 1153.5" fill="none" stroke="#2563eb" stroke-width="1.8" stroke-linecap="round"/>
+<text x="792.2" y="1154.0" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11.5" fill="#0f172a">End-to-end generation flow (14.3 s warm)</text>
+<line x1="1090.2" y1="1150.0" x2="1114.2" y2="1150.0" stroke="#475569" stroke-width="2.1" stroke-dasharray="5 3"/>
+<path d="M1110.2 1146.5 L1115.2 1150.0 L1110.2 1153.5" fill="none" stroke="#475569" stroke-width="1.8" stroke-linecap="round"/>
+<text x="1122.2" y="1154.0" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11.5" fill="#0f172a">Kernel &amp; arena execution binding</text>
+<line x1="1365.8" y1="1150.0" x2="1389.8" y2="1150.0" stroke="#94a3b8" stroke-width="2.1" stroke-dasharray="2 3"/>
+<path d="M1385.8 1146.5 L1390.8 1150.0 L1385.8 1153.5" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-linecap="round"/>
+<text x="1397.8" y="1154.0" font-family="Inter, &#39;Liberation Sans&#39;, -apple-system, BlinkMacSystemFont, &#39;Noto Sans SC&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="11.5" fill="#0f172a">Residency tier selection</text>
+</svg>

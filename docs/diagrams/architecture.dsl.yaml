@@ -1,0 +1,360 @@
+version: 3
+kind: architecture
+title: ltx-rs System Architecture
+subtitle: Zero-Python, Zero-MLX Pure-Rust LTX-2.5 (8-bit INT8-ConvRot) · Dual-AOT Native Apple Metal 3.1 / M5 NAX
+theme: clean
+direction: TB
+seed: 42
+
+groups:
+  - id: tier_access
+    label: "apps/cli & apps/studio · Access & Delivery (#![forbid(unsafe)])"
+    icon: globe
+    tier: 0
+    headerPosition: left-rail
+    style: subtle
+    emphasis: default
+    childOrder: explicit
+    children:
+      - cli_cmd
+      - web_studio
+      - axum_server
+      - mp4_out
+
+  - id: tier_orch
+    label: "crates/pipeline & crates/core · Safe Rust Orchestration"
+    icon: rust
+    tier: 1
+    headerPosition: left-rail
+    style: solid
+    emphasis: primary
+    childOrder: explicit
+    children:
+      - model_registry
+      - ltx_pipeline
+      - core_math
+
+  - id: tier_models
+    label: "LTX-2.5 Neural Models · Pure-Metal Safe Rust"
+    icon: brain
+    tier: 2
+    headerPosition: left-rail
+    style: solid
+    emphasis: accent
+    childOrder: explicit
+    children:
+      - gemma_enc
+      - dit_model
+      - latent_upscaler
+      - av_vae
+
+  - id: tier_ffi
+    label: "crates/metal-runtime · Isolated unsafe FFI (Zero-MLX)"
+    icon: gpu
+    tier: 3
+    headerPosition: left-rail
+    style: dashed
+    emphasis: warn
+    childOrder: explicit
+    children:
+      - safetensors_reader
+      - metal_ctx
+      - aot_kernels
+
+  - id: tier_platform
+    label: "Apple Silicon Platform & Weights"
+    icon: chip
+    tier: 4
+    headerPosition: left-rail
+    style: subtle
+    emphasis: muted
+    childOrder: explicit
+    children:
+      - hf_weights
+      - apple_gpu
+      - videotoolbox
+
+nodes:
+  # ── Tier 0: Access & Delivery ───────────────────────────────────────────
+  - id: cli_cmd
+    label: ltfx CLI
+    sublabel: generate · serve · bench · info
+    shape: pill
+    icon: rust
+    badge: 11 MB
+    group: tier_access
+
+  - id: web_studio
+    label: Cinema Web Studio
+    sublabel: rust-embed · Gallery · Telemetry
+    shape: actor
+    icon: globe
+    group: tier_access
+
+  - id: axum_server
+    label: Axum HTTP / SSE
+    sublabel: /api/generate · 15m idle evict
+    shape: box
+    icon: api
+    emphasis: primary
+    group: tier_access
+
+  - id: mp4_out
+    label: Synchronized MP4
+    sublabel: H.264 + 48 kHz Stereo AAC
+    shape: pill
+    icon: bolt
+    badge: 14.3 s warm
+    emphasis: secondary
+    group: tier_access
+
+  # ── Tier 1: Orchestration & Core Math ───────────────────────────────────
+  - id: model_registry
+    label: ModelRegistry
+    sublabel: HF Range resume · 5 files
+    shape: cylinder
+    icon: db
+    badge: ~37 GiB
+    group: tier_orch
+
+  - id: ltx_pipeline
+    label: LtxPipeline
+    sublabel: 3-Stage Isolation · Auto Cache
+    shape: box
+    icon: server
+    emphasis: primary
+    group: tier_orch
+
+  - id: core_math
+    label: ltfx-core
+    sublabel: 3D/1D RoPE · Euler SDE · Presets
+    shape: box
+    icon: layers
+    group: tier_orch
+
+  # ── Tier 2: LTX-2.5 Neural Modules ──────────────────────────────────────
+  - id: gemma_enc
+    label: Gemma 4 12B
+    sublabel: INT8-ConvRot · Prefix-Trim
+    shape: box
+    icon: brain
+    badge: 0.2 s
+    emphasis: accent
+    group: tier_models
+
+  - id: dit_model
+    label: 22B Dual-Stream DiT
+    sublabel: 48L AV · 8L Connectors · AdaLN
+    shape: box
+    icon: brain
+    repeat: "x48"
+    emphasis: primary
+    group: tier_models
+
+  - id: latent_upscaler
+    label: Spatial Upscaler x2
+    sublabel: BF16 ResNet · Stage 1->2
+    shape: box
+    icon: bolt
+    emphasis: accent
+    group: tier_models
+
+  - id: av_vae
+    label: Video & Audio VAE
+    sublabel: NHWC Conv3D + BigVGAN v2
+    shape: box
+    icon: gpu
+    badge: 48 kHz
+    emphasis: secondary
+    group: tier_models
+
+  # ── Tier 3: Isolated Metal FFI ──────────────────────────────────────────
+  - id: safetensors_reader
+    label: SafetensorsReader
+    sublabel: direct pread · .comfy_quant
+    shape: box
+    icon: db
+    emphasis: warn
+    group: tier_ffi
+
+  - id: metal_ctx
+    label: MetalContext & Arenas
+    sublabel: Dual-Arena · MTLResidencySet
+    shape: box
+    icon: gpu
+    emphasis: warn
+    group: tier_ffi
+
+  - id: aot_kernels
+    label: Metal 3.1 / 4.0 NAX
+    sublabel: BF16xINT8 · H4 FWHT · FlashSDPA
+    shape: box
+    icon: chip
+    badge: 30.6 TFLOPS
+    emphasis: warn
+    group: tier_ffi
+
+  # ── Tier 4: Platform & Hardware ─────────────────────────────────────────
+  - id: hf_weights
+    label: Lightricks/LTX-2.5
+    sublabel: Official 8-bit .safetensors
+    shape: cylinder
+    icon: cloud
+    emphasis: muted
+    group: tier_platform
+
+  - id: apple_gpu
+    label: Apple Silicon GPU
+    sublabel: M1-M5 · Unified Memory
+    shape: hexagon
+    icon: chip
+    badge: macOS 14+
+    emphasis: muted
+    group: tier_platform
+
+  - id: videotoolbox
+    label: VideoToolbox / FFmpeg
+    sublabel: Streaming h264_videotoolbox
+    shape: box
+    icon: server
+    emphasis: muted
+    group: tier_platform
+
+edges:
+  - from: cli_cmd
+    to: ltx_pipeline
+    label: one-shot
+    step: "1a"
+    role: flow
+
+  - from: web_studio
+    to: axum_server
+    label: REST + SSE
+    step: "1b"
+    role: flow
+
+  - from: axum_server
+    to: ltx_pipeline
+    label: ResidencyPolicy::Auto
+    step: "2"
+    role: async
+    style: dashed
+    emphasis: primary
+
+  - from: model_registry
+    to: ltx_pipeline
+    label: weight paths
+    role: dependency
+    style: dotted
+
+  - from: core_math
+    to: ltx_pipeline
+    label: sigmas & RoPE
+    role: dependency
+    style: dotted
+
+  - from: ltx_pipeline
+    to: gemma_enc
+    label: Stage A
+    step: "3"
+    role: flow
+    emphasis: accent
+
+  - from: gemma_enc
+    to: dit_model
+    label: text embeds
+    step: "4"
+    role: flow
+    emphasis: primary
+
+  - from: dit_model
+    to: latent_upscaler
+    label: Stage 1 (8x)
+    step: "5"
+    role: flow
+    emphasis: primary
+
+  - from: latent_upscaler
+    to: dit_model
+    label: Stage 2 (2-3x)
+    role: feedback
+    style: dashed
+    emphasis: accent
+
+  - from: latent_upscaler
+    to: av_vae
+    label: Stage C latents
+    step: "6"
+    role: flow
+    emphasis: secondary
+
+  - from: av_vae
+    to: videotoolbox
+    label: RGB24 + WAV pipe
+    step: "7"
+    role: flow
+    emphasis: secondary
+
+  - from: videotoolbox
+    to: mp4_out
+    label: +faststart MP4
+    step: "8"
+    role: feedback
+    style: solid
+    emphasis: secondary
+    portHint:
+      from: right
+      to: right
+
+  - from: safetensors_reader
+    to: metal_ctx
+    label: StorageModeShared
+    role: flow
+
+  - from: [gemma_enc, dit_model]
+    to: metal_ctx
+    label: zero-sync batches
+    role: dependency
+    style: dashed
+
+  - from: [dit_model, av_vae]
+    to: aot_kernels
+    label: NAX GEMM / Conv
+    role: dependency
+    style: dashed
+
+  - from: safetensors_reader
+    to: hf_weights
+    label: pread
+    role: dependency
+    style: dotted
+
+  - from: [metal_ctx, aot_kernels]
+    to: apple_gpu
+    label: MTLCommandQueue
+    role: dependency
+    style: dotted
+
+legend:
+  position: bottom-left
+  items:
+    - label: Forward pipeline (Stages A-C)
+      style: solid
+      role: flow
+      emphasis: primary
+    - label: Async job / GPU dispatch
+      style: dashed
+      role: async
+      emphasis: default
+    - label: Stage-2 refinement & MP4 output
+      style: dashed
+      role: feedback
+      emphasis: accent
+    - label: Hardware / storage dependency
+      style: dotted
+      role: dependency
+      emphasis: muted
+
+layout:
+  pattern: tiered-stack
+  tierOrder: explicit

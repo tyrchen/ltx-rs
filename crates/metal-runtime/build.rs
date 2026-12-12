@@ -53,29 +53,32 @@ fn main() {
 
     let cache_flag = format!("-fmodules-cache-path={}", module_cache_dir.display());
 
-    // Always compile portable Metal 3 library (`-std=metal3.1` or `-std=metal3.2`).
-    let metal3_std = if probe_metal_std("-std=metal3.1", &cache_flag) {
-        "-std=metal3.1"
-    } else {
-        "-std=metal3.2"
-    };
+    // Always compile portable Metal 3 library (`-std=metal3.1` targeting macOS 14.0+, or `3.2` on 15.0+).
+    let (metal3_std, metal3_min_os) =
+        if probe_metal_flags("-std=metal3.1", "-mmacos-version-min=14.0", &cache_flag) {
+            ("-std=metal3.1", "-mmacos-version-min=14.0")
+        } else {
+            ("-std=metal3.2", "-mmacos-version-min=15.0")
+        };
     build_metallib(
         &shader_files,
         &shaders_dir,
         &out_dir,
         metal3_std,
+        metal3_min_os,
         &cache_flag,
         "metal3",
         &out_dir.join("ltfx_metal3.metallib"),
     );
 
     // Additionally compile Metal 4.0 NAX fast-path library when the host SDK supports it.
-    if probe_metal_std("-std=metal4.0", &cache_flag) {
+    if probe_metal_flags("-std=metal4.0", "-mmacos-version-min=26.0", &cache_flag) {
         build_metallib(
             &shader_files,
             &shaders_dir,
             &out_dir,
             "-std=metal4.0",
+            "-mmacos-version-min=26.0",
             &cache_flag,
             "metal4",
             &out_dir.join("ltfx_metal4.metallib"),
@@ -84,9 +87,9 @@ fn main() {
     }
 }
 
-fn probe_metal_std(std_flag: &str, cache_flag: &str) -> bool {
+fn probe_metal_flags(std_flag: &str, min_os_flag: &str, cache_flag: &str) -> bool {
     tool_command("LTFX_METAL_BIN", "metal")
-        .args([std_flag, cache_flag, "-x", "metal", "-E", "-"])
+        .args([std_flag, min_os_flag, cache_flag, "-x", "metal", "-E", "-"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -94,11 +97,13 @@ fn probe_metal_std(std_flag: &str, cache_flag: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_metallib(
     shader_files: &[PathBuf],
     shaders_dir: &Path,
     out_dir: &Path,
     std_flag: &str,
+    min_os_flag: &str,
     cache_flag: &str,
     suffix: &str,
     metallib_path: &Path,
@@ -111,7 +116,14 @@ fn build_metallib(
             .and_then(OsStr::to_str)
             .expect("invalid shader filename");
         let air_path = out_dir.join(format!("{stem}_{suffix}.air"));
-        compile_metal_to_air(shader, shaders_dir, &air_path, std_flag, cache_flag);
+        compile_metal_to_air(
+            shader,
+            shaders_dir,
+            &air_path,
+            std_flag,
+            min_os_flag,
+            cache_flag,
+        );
         air_files.push(air_path);
     }
 
@@ -123,7 +135,7 @@ fn build_metallib(
         .expect("failed to invoke metallib");
     assert!(
         status.success(),
-        "metallib ({std_flag}) failed while linking {}",
+        "metallib ({std_flag} {min_os_flag}) failed while linking {}",
         metallib_path.display()
     );
 }
@@ -133,11 +145,13 @@ fn compile_metal_to_air(
     include_dir: &Path,
     air_path: &Path,
     std_flag: &str,
+    min_os_flag: &str,
     cache_flag: &str,
 ) {
     let status = tool_command("LTFX_METAL_BIN", "metal")
         .args([
             std_flag,
+            min_os_flag,
             "-O2",
             cache_flag,
             "-I",
@@ -151,7 +165,7 @@ fn compile_metal_to_air(
         .expect("failed to invoke metal compiler");
     assert!(
         status.success(),
-        "metal ({std_flag}) failed for {}",
+        "metal ({std_flag} {min_os_flag}) failed for {}",
         shader.display()
     );
 }

@@ -1,0 +1,1486 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ltx-rs (ltfx) — Zero-Python Native Apple Metal LTX-2.5 Video Engine</title>
+  <meta name="description" content="Pure Rust, Zero-MLX native Apple Metal 3.1 & Metal 4.0 NAX inference engine and Cinema Web Studio for Lightricks LTX-2.5 (8-bit INT8-ConvRot) joint audio-video generation. 30.63 TFLOPS, 14.3 s warm generation, single 11 MB macOS binary." />
+  <style>
+    :root {
+      --bg: #faf8f5;
+      --bg-subtle: #f3efe8;
+      --surface: #ffffff;
+      --ink: #181715;
+      --muted: #5c5750;
+      --border: #e6dfd4;
+      --accent: #c85a32;
+      --accent-dark: #a64623;
+      --accent-soft: #faeae3;
+      --teal: #1d6f63;
+      --teal-soft: #e4f3f0;
+      --code-bg: #1e1c1a;
+      --code-ink: #f4efe8;
+      --shadow-sm: 0 2px 8px rgba(24, 23, 21, 0.05);
+      --shadow-md: 0 12px 32px rgba(24, 23, 21, 0.08);
+      --radius: 16px;
+      --radius-sm: 10px;
+      --mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Sticky Header */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(250, 248, 245, 0.88);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 66px;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 18px;
+      color: var(--ink);
+      letter-spacing: -0.02em;
+    }
+    .brand:hover { text-decoration: none; }
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, var(--accent), #e3824f);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-size: 12px;
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      box-shadow: 0 4px 12px rgba(200, 90, 50, 0.25);
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      font-size: 14px;
+      font-weight: 500;
+    }
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover { color: var(--ink); text-decoration: none; }
+    .nav-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .lang-toggle {
+      display: inline-flex;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 3px;
+    }
+    .lang-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 11px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .lang-btn.active {
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: var(--shadow-sm);
+    }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 14px;
+      font-weight: 600;
+      padding: 12px 20px;
+      border-radius: 12px;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: transform 0.12s ease, box-shadow 0.15s ease, background 0.15s ease;
+    }
+    .btn:hover { text-decoration: none; transform: translateY(-1px); }
+    .btn-primary {
+      background: var(--accent);
+      color: #fff;
+      box-shadow: 0 6px 18px rgba(200, 90, 50, 0.26);
+    }
+    .btn-primary:hover { background: var(--accent-dark); }
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--ink);
+      border-color: var(--border);
+      box-shadow: var(--shadow-sm);
+    }
+    .btn-secondary:hover { background: var(--bg-subtle); }
+    .btn-sm { padding: 8px 14px; font-size: 13px; border-radius: 9px; }
+
+    /* Hero */
+    .hero {
+      padding: 72px 0 56px;
+      text-align: center;
+    }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--accent-soft);
+      color: var(--accent-dark);
+      border: 1px solid rgba(200, 90, 50, 0.2);
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 22px;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent);
+    }
+    h1 {
+      font-size: clamp(34px, 5.2vw, 56px);
+      line-height: 1.08;
+      letter-spacing: -0.035em;
+      font-weight: 800;
+      max-width: 880px;
+      margin: 0 auto 20px;
+    }
+    .accent-text { color: var(--accent); }
+    .hero-sub {
+      font-size: clamp(16px, 2vw, 19px);
+      color: var(--muted);
+      max-width: 740px;
+      margin: 0 auto 30px;
+    }
+    .hero-actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+      margin-bottom: 28px;
+    }
+
+    /* One-line Hero Install Card */
+    .hero-install {
+      max-width: 720px;
+      margin: 0 auto 44px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      text-align: left;
+      box-shadow: var(--shadow-sm);
+    }
+    .hero-install-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .hero-install-tag {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--accent-dark);
+      background: var(--accent-soft);
+      padding: 2px 9px;
+      border-radius: 999px;
+    }
+    .hero-cmd-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--code-bg);
+      color: var(--code-ink);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-family: var(--mono);
+      font-size: 13px;
+      overflow-x: auto;
+    }
+    .hero-cmd-row code {
+      background: none;
+      color: var(--code-ink);
+      padding: 0;
+      white-space: nowrap;
+    }
+    .hero-copy-btn {
+      flex-shrink: 0;
+      border: 1px solid rgba(255,255,255,0.18);
+      background: rgba(255,255,255,0.1);
+      color: #fff;
+      padding: 6px 12px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .hero-copy-btn:hover { background: rgba(255,255,255,0.18); }
+    .hero-install-note {
+      margin-top: 10px;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    /* KPI Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 16px;
+      text-align: left;
+    }
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+      box-shadow: var(--shadow-sm);
+    }
+    .kpi-value {
+      font-size: 32px;
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      color: var(--ink);
+      line-height: 1.1;
+      margin-bottom: 6px;
+    }
+    .kpi-value.teal { color: var(--teal); }
+    .kpi-value.accent { color: var(--accent); }
+    .kpi-label {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+      margin-bottom: 4px;
+    }
+    .kpi-note {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    /* Sections */
+    section { padding: 64px 0; }
+    .section-head {
+      margin-bottom: 34px;
+      max-width: 760px;
+    }
+    .section-tag {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--accent);
+      margin-bottom: 8px;
+    }
+    h2 {
+      font-size: clamp(26px, 3.4vw, 36px);
+      letter-spacing: -0.025em;
+      line-height: 1.18;
+      margin-bottom: 10px;
+    }
+    .section-desc { color: var(--muted); font-size: 16px; }
+
+    /* Bar Chart Comparison */
+    .chart-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 18px;
+      margin-bottom: 28px;
+    }
+    .chart-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 24px;
+      box-shadow: var(--shadow-sm);
+    }
+    .chart-title {
+      font-size: 15px;
+      font-weight: 700;
+      margin-bottom: 4px;
+    }
+    .chart-sub {
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-bottom: 18px;
+    }
+    .bar-row { margin-bottom: 14px; }
+    .bar-row:last-child { margin-bottom: 0; }
+    .bar-meta {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 13px;
+      margin-bottom: 6px;
+    }
+    .bar-name { font-weight: 600; }
+    .bar-val { font-family: var(--mono); font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+    .bar-val.win { color: var(--teal); font-weight: 700; }
+    .bar-track {
+      height: 11px;
+      border-radius: 999px;
+      background: var(--bg-subtle);
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.5s ease;
+    }
+    .bar-fill.rust { background: linear-gradient(90deg, var(--accent), #e3824f); }
+    .bar-fill.teal { background: linear-gradient(90deg, var(--teal), #2d9c8c); }
+    .bar-fill.mid { background: #b8afa2; }
+    .bar-fill.slow { background: #d5cdc1; }
+
+    /* Comparison Table */
+    .table-wrap {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow-x: auto;
+      box-shadow: var(--shadow-sm);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+      min-width: 720px;
+    }
+    th, td {
+      padding: 14px 16px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      background: var(--bg-subtle);
+      font-weight: 700;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    th.hl {
+      background: var(--accent-soft);
+      color: var(--accent-dark);
+    }
+    td.hl {
+      background: rgba(250, 234, 227, 0.28);
+      font-weight: 600;
+    }
+    tr:last-child td { border-bottom: none; }
+    .footnote {
+      margin-top: 12px;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    /* Pipeline & Feature Grid */
+    .pipeline {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 10px;
+      margin-bottom: 28px;
+    }
+    .pipe-step {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 16px 14px;
+      position: relative;
+    }
+    .pipe-num {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--accent);
+      margin-bottom: 6px;
+    }
+    .pipe-title { font-size: 13.5px; font-weight: 700; margin-bottom: 4px; }
+    .pipe-desc { font-size: 12px; color: var(--muted); line-height: 1.45; }
+
+    .diagram-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 18px;
+      margin-bottom: 28px;
+    }
+    .diagram-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .diagram-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .diagram-card-title {
+      font-size: 14px;
+      font-weight: 700;
+    }
+    .diagram-card img {
+      width: 100%;
+      height: auto;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #ffffff;
+      display: block;
+    }
+
+    .feature-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+    }
+    .feature-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+      box-shadow: var(--shadow-sm);
+    }
+    .feature-badge {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--teal);
+      background: var(--teal-soft);
+      padding: 3px 9px;
+      border-radius: 999px;
+      margin-bottom: 12px;
+    }
+    .feature-card h3 { font-size: 16px; margin-bottom: 8px; }
+    .feature-card p { font-size: 13.5px; color: var(--muted); }
+
+    /* Code Tabs */
+    .tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+    .tab-btn {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 8px 14px;
+      border-radius: 10px;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--ink);
+      color: #fff;
+      border-color: var(--ink);
+    }
+    .code-box {
+      position: relative;
+      background: var(--code-bg);
+      color: var(--code-ink);
+      border-radius: var(--radius);
+      padding: 20px 22px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.65;
+      box-shadow: var(--shadow-md);
+    }
+    .copy-btn {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      background: rgba(255, 255, 255, 0.12);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 11px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: rgba(255, 255, 255, 0.22); }
+
+    /* Releases Section */
+    .release-latest {
+      background: var(--surface);
+      border: 1.5px solid rgba(200, 90, 50, 0.35);
+      border-radius: var(--radius);
+      padding: 28px;
+      box-shadow: var(--shadow-md);
+      margin-bottom: 22px;
+    }
+    .release-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    .release-tag-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .badge-latest {
+      background: var(--accent);
+      color: #fff;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 999px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .release-ver {
+      font-family: var(--mono);
+      font-size: 22px;
+      font-weight: 800;
+    }
+    .release-date {
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .release-summary {
+      font-size: 14px;
+      color: var(--muted);
+      margin-bottom: 18px;
+      white-space: pre-line;
+    }
+    .asset-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 18px;
+    }
+    .release-list {
+      display: grid;
+      gap: 12px;
+    }
+    .release-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 16px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .release-status {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 10px;
+    }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 36px 0 48px;
+      margin-top: 24px;
+      color: var(--muted);
+      font-size: 13.5px;
+    }
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+    }
+    .footer-links {
+      display: flex;
+      gap: 18px;
+      flex-wrap: wrap;
+    }
+
+    @media (max-width: 960px) {
+      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+      .chart-grid { grid-template-columns: 1fr; }
+      .diagram-grid { grid-template-columns: 1fr; }
+      .pipeline { grid-template-columns: repeat(2, 1fr); }
+      .feature-grid { grid-template-columns: 1fr; }
+      .nav-links { display: none; }
+    }
+    @media (max-width: 560px) {
+      .kpi-grid { grid-template-columns: 1fr; }
+      .pipeline { grid-template-columns: 1fr; }
+      .hero { padding: 48px 0 36px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a class="brand" href="#">
+        <span class="brand-mark">LTX</span>
+        <span>ltx-rs</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#benchmarks" data-i18n="navBench">Benchmarks</a>
+        <a href="#architecture" data-i18n="navArch">Architecture</a>
+        <a href="#quickstart" data-i18n="navQuick">Quick Start</a>
+        <a href="#releases" data-i18n="navRel">macOS Releases</a>
+      </nav>
+      <div class="nav-right">
+        <div class="lang-toggle" role="group" aria-label="Language">
+          <button class="lang-btn active" id="btnEn" onclick="setLang('en')">EN</button>
+          <button class="lang-btn" id="btnZh" onclick="setLang('zh')">中文</button>
+        </div>
+        <a class="btn btn-secondary btn-sm" href="https://github.com/tyrchen/ltx-rs" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="eyebrow">
+          <span class="dot"></span>
+          <span data-i18n="eyebrow">Zero-Python · Zero-MLX · Native Apple Metal 3.1 / 4.0 NAX · M1–M5 · macOS 14.0+</span>
+        </div>
+        <h1 data-i18n-html="heroTitle">LTX-2.5 Joint Audio-Video Generation on Apple Silicon — <span class="accent-text">Pure Rust &amp; Metal 4 NAX</span></h1>
+        <p class="hero-sub" data-i18n="heroSub">
+          A native Apple Metal 3/4 NAX inference engine and embedded Cinema Web Studio for Lightricks LTX-2.5 (8-bit INT8-ConvRot). Ships as a single 11 MB signed macOS executable with AOT-embedded shaders — reaching 30.63 TFLOPS mixed-precision GEMM and 14.3 s warm 768×512 two-stage audio-video synthesis.
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" id="heroDownloadBtn" href="#releases" data-i18n="heroDownload">Download macOS Release</a>
+          <a class="btn btn-secondary" href="#benchmarks" data-i18n="heroCompare">View M5 Pro Benchmarks</a>
+          <a class="btn btn-secondary" href="https://github.com/tyrchen/ltx-rs" target="_blank" rel="noopener" data-i18n="heroGitHub">View on GitHub</a>
+        </div>
+
+        <div class="hero-install">
+          <div class="hero-install-head">
+            <span data-i18n="heroInstallLabel">One-line install (Apple Silicon M1–M5, macOS 14.0+, SHA-256 + Developer ID signed)</span>
+            <span class="hero-install-tag" id="heroInstallTag">v0.1.0</span>
+          </div>
+          <div class="hero-cmd-row">
+            <code id="heroInstallCmd">curl -fsSL https://tyrchen.github.io/ltx-rs/install.sh | sh</code>
+            <button class="hero-copy-btn" id="heroCopyBtn" onclick="copyHeroInstall()" data-i18n="copy">Copy</button>
+          </div>
+          <div class="hero-install-note" data-i18n-html="heroInstallNote">
+            Zero Python, zero PyTorch, zero MLX. Auto-selects Metal 4.0 NAX (M5 / macOS 26+) or portable Metal 3.1 SIMD (M1–M5 / macOS 14+). Requires <code>ffmpeg</code> for VideoToolbox MP4 muxing. <a href="install.sh" target="_blank" rel="noopener">Inspect install.sh ↗</a>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-value accent">14.3 s</div>
+            <div class="kpi-label" data-i18n="kpi1Label">Warm Two-Stage AV Generation</div>
+            <div class="kpi-note" data-i18n="kpi1Note">768×512 17f + 48 kHz stereo (12.3× vs v0)</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value teal">30.63</div>
+            <div class="kpi-label" data-i18n="kpi2Label">TFLOPS INT8-ConvRot GEMM</div>
+            <div class="kpi-note" data-i18n="kpi2Note">Metal 4 NAX direct BF16 × INT8 matmul2d</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value">&le; 22 GiB</div>
+            <div class="kpi-label" data-i18n="kpi3Label">Strict CLI Peak Unified Memory</div>
+            <div class="kpi-note" data-i18n="kpi3Note">3-stage isolation, or 64 GB Studio hot cache</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value">4.3 MB</div>
+            <div class="kpi-label" data-i18n="kpi4Label">macOS Release Archive</div>
+            <div class="kpi-note" data-i18n="kpi4Note">11 MB binary + embedded Metal 3/4 + Web Studio</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Benchmarks -->
+    <section id="benchmarks">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-tag" data-i18n="benchTag">Measured on Apple M5 Pro (64 GB)</div>
+          <h2 data-i18n="benchTitle">From 175.6 s to 14.3 s — End-to-End Metal 4 NAX Acceleration</h2>
+          <p class="section-desc" data-i18n="benchDesc">
+            Direct-device mixed-precision Metal 4 NAX tensor matmul, Channels-Last NHWC BF16 Video VAE decoding (21.8× faster), Gemma 4 prefix trimming (15.5× faster), and register-resident FlashSDPA unlock desktop-class LTX-2.5 8-bit generation directly on a MacBook Pro.
+          </p>
+        </div>
+
+        <div class="chart-grid">
+          <div class="chart-card">
+            <div class="chart-title" data-i18n="chart1Title">End-to-End 768×512 17f + 48 kHz Stereo (Lower is Faster)</div>
+            <div class="chart-sub" data-i18n="chart1Sub">Apple M5 Pro 64 GB · Official Lightricks/LTX-2.5 8-bit INT8-ConvRot weights</div>
+            <div class="bar-row">
+              <div class="bar-meta">
+                <span class="bar-name" data-i18n="barStudioWarm">Web Studio Warm Cache (Balanced, ResidencyPolicy::All)</span>
+                <span class="bar-val win">14.3 s (12.3×)</span>
+              </div>
+              <div class="bar-track"><div class="bar-fill rust" style="width: 11%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta">
+                <span class="bar-name" data-i18n="barCliCold">CLI Cold Start (Balanced, &le; 22 GiB peak)</span>
+                <span class="bar-val win">22.8 s (7.7×)</span>
+              </div>
+              <div class="bar-track"><div class="bar-fill teal" style="width: 18%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta">
+                <span class="bar-name" data-i18n="barP0">After P0 (NHWC VAE + Gemma Trim + Dual-Arena)</span>
+                <span class="bar-val">51.6 s (3.4×)</span>
+              </div>
+              <div class="bar-track"><div class="bar-fill mid" style="width: 39%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta">
+                <span class="bar-name" data-i18n="barBaseline">Initial v0 Baseline (Cold, NCHW Conv3D)</span>
+                <span class="bar-val">175.6 s (1.0×)</span>
+              </div>
+              <div class="bar-track"><div class="bar-fill slow" style="width: 98%;"></div></div>
+            </div>
+          </div>
+
+          <div class="chart-card">
+            <div class="chart-title" data-i18n="chart2Title">Kernel Throughput: Metal 4 NAX vs. Metal 3 SIMD (Higher is Better)</div>
+            <div class="chart-sub" data-i18n="chart2Sub">ltfx bench on Apple M5 Pro · Direct BF16 × INT8 matmul2d &amp; FlashSDPA</div>
+            <div class="bar-row">
+              <div class="bar-meta">
+                <span class="bar-name">BF16 Linear [2048×4096→16384] (Metal 4 NAX)</span>
+                <span class="bar-val win">30.95 TFLOPS</span>
+              </div>
+              <div class="bar-track"><div class="bar-fill rust" style="width: 100%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta">
+                <span class="bar-name">INT8-ConvRot Linear [2048×4096→16384] (Metal 4 NAX)</span>
+                <span class="bar-val win">30.63 TFLOPS</span>
+              </div>
+              <div class="bar-track"><div class="bar-fill teal" style="width: 99%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta">
+                <span class="bar-name">INT8-ConvRot Linear [2048×4096→16384] (Metal 3 SIMD)</span>
+                <span class="bar-val">3.57 TFLOPS</span>
+              </div>
+              <div class="bar-track"><div class="bar-fill mid" style="width: 14%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta">
+                <span class="bar-name">FlashSDPA [L=4096, H=32, D=128] (NAX vs. Metal 3)</span>
+                <span class="bar-val win">2.97 vs 0.19 TFLOPS (15.7×)</span>
+              </div>
+              <div class="bar-track"><div class="bar-fill teal" style="width: 78%;"></div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="colMetric">Dimension</th>
+                <th class="hl">ltx-rs (ltfx · Native Metal 3/4 NAX)</th>
+                <th data-i18n="colPyMps">Python / ComfyUI (PyTorch MPS)</th>
+                <th data-i18n="colPyMlx">Python MLX Pipelines</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td data-i18n="rowRuntime">Runtime Stack</td>
+                <td class="hl" data-i18n="rowRuntimeRs">Single 11 MB Rust binary + system ffmpeg</td>
+                <td data-i18n="rowRuntimePy">Python 3.11+ + PyTorch + ComfyUI + comfy-kitchen (~6+ GB)</td>
+                <td data-i18n="rowRuntimeMlx">Python + C++ MLX runtime + external mlx.metallib</td>
+              </tr>
+              <tr>
+                <td data-i18n="rowSize">Distribution Size</td>
+                <td class="hl" data-i18n="rowSizeRs">4.3 MB tarball / 11 MB binary (embedded Metal 3/4 + Studio)</td>
+                <td data-i18n="rowSizePy">Multi-GB virtualenv &amp; custom nodes</td>
+                <td data-i18n="rowSizeMlx">Hundreds of MB + 180–226 MB external metallib</td>
+              </tr>
+              <tr>
+                <td data-i18n="rowConvRot">INT8-ConvRot (H4^⊗4)</td>
+                <td class="hl" data-i18n="rowConvRotRs">Native Regular Hadamard + fused GELU+FWHT + NAX BF16×INT8</td>
+                <td data-i18n="rowConvRotPy">Requires comfy-kitchen CUDA/CPU fallbacks</td>
+                <td data-i18n="rowConvRotMlx">Requires checkpoint re-quantization / conversion</td>
+              </tr>
+              <tr>
+                <td data-i18n="rowVae">Video VAE Decode (768×512 17f)</td>
+                <td class="hl" data-i18n="rowVaeRs">1.7–1.9 s (NHWC BF16 chunked im2col + NAX, 21.8× speedup)</td>
+                <td data-i18n="rowVaePy">Slow 3D Conv on MPS (frequent CPU tiling)</td>
+                <td data-i18n="rowVaeMlx">Standard graph conv execution</td>
+              </tr>
+              <tr>
+                <td data-i18n="rowGemma">Gemma 4 12B Text Encode</td>
+                <td class="hl" data-i18n="rowGemmaRs">0.2 s (prefix-trimmed execution, 15.5× speedup)</td>
+                <td data-i18n="rowGemmaPy">Full padded 1024-token prefill overhead</td>
+                <td data-i18n="rowGemmaMlx">Python tokenizer + lazy graph dispatch</td>
+              </tr>
+              <tr>
+                <td data-i18n="rowMem">Unified Memory Policy</td>
+                <td class="hl" data-i18n="rowMemRs">&le; 22 GiB strict 3-stage CLI · Auto hot cache + 15m auto-evict</td>
+                <td data-i18n="rowMemPy">High allocator fragmentation &amp; MPS OOM risk</td>
+                <td data-i18n="rowMemMlx">Manual cache management</td>
+              </tr>
+              <tr>
+                <td data-i18n="rowUi">Web Studio &amp; API</td>
+                <td class="hl" data-i18n="rowUiRs">Embedded Cinema Web Studio + REST/SSE API (ltfx serve)</td>
+                <td data-i18n="rowUiPy">External Node/Python ComfyUI workflow UI</td>
+                <td data-i18n="rowUiMlx">CLI / Python scripts</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="footnote" data-i18n="benchFootnote">
+          All ltx-rs timings were measured locally on Apple M5 Pro (64 GB, macOS, Metal 4.0 NAX) with official Lightricks/LTX-2.5 8-bit INT8-ConvRot safetensors (~37.0 GiB total) and hardware h264_videotoolbox muxing.
+        </p>
+      </div>
+    </section>
+
+    <!-- Architecture -->
+    <section id="architecture" style="background: var(--bg-subtle); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-tag" data-i18n="archTag">Architecture</div>
+          <h2 data-i18n="archTitle">Three-Stage Memory Isolation Built for Apple Silicon</h2>
+          <p class="section-desc" data-i18n="archDesc">
+            Every layer of LTX-2.5 — from Gemma 4 12B and the 48-layer 22B dual-stream DiT to NHWC 3D Video VAE and BigVGAN v2 48 kHz stereo vocoder — runs on hand-written AOT Metal kernels with zero Python or MLX overhead.
+          </p>
+        </div>
+
+        <div class="pipeline">
+          <div class="pipe-step">
+            <div class="pipe-num">01</div>
+            <div class="pipe-title" data-i18n="p1Title">Gemma 4 12B</div>
+            <div class="pipe-desc" data-i18n="p1Desc">Prefix-trimmed INT8-ConvRot + FeatureExtractorV2 (0.2 s)</div>
+          </div>
+          <div class="pipe-step">
+            <div class="pipe-num">02</div>
+            <div class="pipe-title" data-i18n="p2Title">22B DiT Stage 1</div>
+            <div class="pipe-desc" data-i18n="p2Desc">48L dual-stream AV · 8-step Ancestral Euler SDE + 3D/1D RoPE</div>
+          </div>
+          <div class="pipe-step">
+            <div class="pipe-num">03</div>
+            <div class="pipe-title" data-i18n="p3Title">Upscaler ×2</div>
+            <div class="pipe-desc" data-i18n="p3Desc">BF16 3D Spatial Latent Upsampler with per-channel stats</div>
+          </div>
+          <div class="pipe-step">
+            <div class="pipe-num">04</div>
+            <div class="pipe-title" data-i18n="p4Title">22B DiT Stage 2</div>
+            <div class="pipe-desc" data-i18n="p4Desc">2-step TDP or 3-step Cinema refinement with dual-arena batching</div>
+          </div>
+          <div class="pipe-step">
+            <div class="pipe-num">05</div>
+            <div class="pipe-title" data-i18n="p5Title">Video &amp; Audio VAE</div>
+            <div class="pipe-desc" data-i18n="p5Desc">NHWC BF16 Conv3D (1.7 s) + Causal AudioVAE &amp; BigVGAN v2 48 kHz</div>
+          </div>
+          <div class="pipe-step">
+            <div class="pipe-num">06</div>
+            <div class="pipe-title" data-i18n="p6Title">VideoToolbox MP4</div>
+            <div class="pipe-desc" data-i18n="p6Desc">Overlapping temporal decode piped into h264_videotoolbox + AAC</div>
+          </div>
+        </div>
+
+        <div class="diagram-grid">
+          <div class="diagram-card">
+            <div class="diagram-card-head">
+              <span class="diagram-card-title" data-i18n="diag1Title">System Architecture</span>
+              <a class="btn btn-secondary btn-sm" href="diagrams/architecture.svg" target="_blank" rel="noopener" data-i18n="openSvg">Full SVG ↗</a>
+            </div>
+            <img src="diagrams/architecture.svg" alt="ltx-rs System Architecture" loading="lazy" />
+          </div>
+          <div class="diagram-card">
+            <div class="diagram-card-head">
+              <span class="diagram-card-title" data-i18n="diag2Title">Three-Stage Pipeline &amp; Unified Memory</span>
+              <a class="btn btn-secondary btn-sm" href="diagrams/pipeline-memory.svg" target="_blank" rel="noopener" data-i18n="openSvg2">Full SVG ↗</a>
+            </div>
+            <img src="diagrams/pipeline-memory.svg" alt="LTX-2.5 Three-Stage Pipeline and Unified Memory Architecture" loading="lazy" />
+          </div>
+        </div>
+
+        <div class="feature-grid">
+          <div class="feature-card">
+            <span class="feature-badge">Metal 3.1 / 4.0 NAX</span>
+            <h3 data-i18n="f1Title">Dual-Tier AOT Embedded Shaders</h3>
+            <p data-i18n="f1Desc">Compiles Metal 4.0 NAX (M5 / macOS 26+, 258 KiB) and portable Metal 3.1 (M1–M5 / macOS 14+, 193 KiB) directly into one signed binary with explicit deployment targets.</p>
+          </div>
+          <div class="feature-card">
+            <span class="feature-badge">30.63 TFLOPS</span>
+            <h3 data-i18n="f2Title">Direct BF16 × INT8 NAX Matmul</h3>
+            <p data-i18n="f2Desc">Uses Metal 4 mpp::tensor_ops::matmul2d directly on device BF16 activations and INT8-ConvRot weights, matching dense BF16 speed (30.95 TFLOPS) without W8A8 quality loss.</p>
+          </div>
+          <div class="feature-card">
+            <span class="feature-badge">#![forbid(unsafe_code)]</span>
+            <h3 data-i18n="f3Title">Audited Safe Rust Boundary</h3>
+            <p data-i18n="f3Desc">All objc2-metal unsafe FFI is isolated solely inside crates/metal-runtime. All 6 higher-level model, pipeline, and CLI crates are 100% safe Rust.</p>
+          </div>
+          <div class="feature-card">
+            <span class="feature-badge">ResidencyPolicy::Auto</span>
+            <h3 data-i18n="f4Title">Smart Unified Memory Caching</h3>
+            <p data-i18n="f4Desc">CLI runs drop each stage to stay &le; 22 GiB; Web Studio keeps weights hot on 48–64 GB+ Macs for 14.3 s warm runs, with instant Evict VRAM and a 15-minute idle watchdog.</p>
+          </div>
+          <div class="feature-card">
+            <span class="feature-badge">Cinema Web Studio</span>
+            <h3 data-i18n="f5Title">Embedded Zero-Build Studio UI</h3>
+            <p data-i18n="f5Desc">Run ltfx serve for a full cinema viewport at localhost:8787 with live SSE telemetry, Draft/Balanced/Cinema presets, resumable HF downloads, and MP4 gallery.</p>
+          </div>
+          <div class="feature-card">
+            <span class="feature-badge">21.8× Faster VAE</span>
+            <h3 data-i18n="f6Title">NHWC Video VAE &amp; Streaming Mux</h3>
+            <p data-i18n="f6Desc">Channels-Last NHWC BF16 ConvVideoDecoder with chunked im2col + NAX GEMM decodes in 1.7 s while streaming RGB24 windows directly into Apple VideoToolbox.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Quick Start -->
+    <section id="quickstart">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-tag" data-i18n="quickTag">Quick Start</div>
+          <h2 data-i18n="quickTitle">Up and Running in Minutes</h2>
+          <p class="section-desc" data-i18n="quickDesc">
+            Install the standalone signed macOS binary, download the official Lightricks/LTX-2.5 8-bit weights, and generate via Cinema Web Studio, CLI, or the Rust pipeline crate.
+          </p>
+        </div>
+
+        <div class="tabs">
+          <button class="tab-btn active" onclick="showTab('install', this)" data-i18n="tabInstall">macOS Prebuilt Binary</button>
+          <button class="tab-btn" onclick="showTab('studio', this)" data-i18n="tabStudio">Web Studio &amp; CLI</button>
+          <button class="tab-btn" onclick="showTab('rust', this)" data-i18n="tabRust">Rust Crate</button>
+        </div>
+
+        <div class="code-box">
+          <button class="copy-btn" onclick="copyCode()" id="copyBtn" data-i18n="copy">Copy</button>
+          <pre id="codeDisplay"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- Releases Showcase -->
+    <section id="releases" style="background: var(--bg-subtle); border-top: 1px solid var(--border);">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-tag" data-i18n="relTag">macOS Apple Silicon Releases</div>
+          <h2 data-i18n="relTitle">Prebuilt Standalone Binaries</h2>
+          <p class="section-desc" data-i18n="relDesc">
+            Every tagged version publishes a signed, self-contained <code>aarch64-apple-darwin</code> binary archive with SHA-256 checksum directly from GitHub Releases.
+          </p>
+        </div>
+
+        <div id="releaseLatestMount"></div>
+        <div class="release-list" id="releaseHistoryMount"></div>
+        <div class="release-status" id="releaseStatus"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div>
+        <strong>ltx-rs</strong> (<code>ltfx</code>) · MIT License · <span data-i18n="footerCredit">Powered by Lightricks LTX-2.5 &amp; Apple Metal 4 NAX</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/tyrchen/ltx-rs" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/tyrchen/ltx-rs/blob/main/README.md" target="_blank" rel="noopener">README (EN)</a>
+        <a href="https://github.com/tyrchen/ltx-rs/blob/main/README.zh-CN.md" target="_blank" rel="noopener">中文文档</a>
+        <a href="https://github.com/tyrchen/ltx-rs/releases" target="_blank" rel="noopener" data-i18n="footerRel">All Releases</a>
+        <a href="install.sh" target="_blank" rel="noopener">install.sh</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    const REPO = 'tyrchen/ltx-rs';
+    let currentLang = 'en';
+    let currentTab = 'install';
+    let loadedReleases = [];
+
+    const I18N = {
+      en: {
+        navBench: 'Benchmarks',
+        navArch: 'Architecture',
+        navQuick: 'Quick Start',
+        navRel: 'macOS Releases',
+        eyebrow: 'Zero-Python · Zero-MLX · Native Apple Metal 3.1 / 4.0 NAX · M1–M5 · macOS 14.0+',
+        heroTitle: 'LTX-2.5 Joint Audio-Video Generation on Apple Silicon — <span class="accent-text">Pure Rust &amp; Metal 4 NAX</span>',
+        heroSub: 'A native Apple Metal 3/4 NAX inference engine and embedded Cinema Web Studio for Lightricks LTX-2.5 (8-bit INT8-ConvRot). Ships as a single 11 MB signed macOS executable with AOT-embedded shaders — reaching 30.63 TFLOPS mixed-precision GEMM and 14.3 s warm 768×512 two-stage audio-video synthesis.',
+        heroInstallLabel: 'One-line install (Apple Silicon M1–M5, macOS 14.0+, SHA-256 + Developer ID signed)',
+        heroInstallNote: 'Zero Python, zero PyTorch, zero MLX. Auto-selects Metal 4.0 NAX (M5 / macOS 26+) or portable Metal 3.1 SIMD (M1–M5 / macOS 14+). Requires <code>ffmpeg</code> for VideoToolbox MP4 muxing. <a href="install.sh" target="_blank" rel="noopener">Inspect install.sh ↗</a>',
+        heroDownload: 'Download macOS Release',
+        heroCompare: 'View M5 Pro Benchmarks',
+        heroGitHub: 'View on GitHub',
+        kpi1Label: 'Warm Two-Stage AV Generation',
+        kpi1Note: '768×512 17f + 48 kHz stereo (12.3× vs v0)',
+        kpi2Label: 'TFLOPS INT8-ConvRot GEMM',
+        kpi2Note: 'Metal 4 NAX direct BF16 × INT8 matmul2d',
+        kpi3Label: 'Strict CLI Peak Unified Memory',
+        kpi3Note: '3-stage isolation, or 64 GB Studio hot cache',
+        kpi4Label: 'macOS Release Archive',
+        kpi4Note: '11 MB binary + embedded Metal 3/4 + Web Studio',
+        benchTag: 'Measured on Apple M5 Pro (64 GB)',
+        benchTitle: 'From 175.6 s to 14.3 s — End-to-End Metal 4 NAX Acceleration',
+        benchDesc: 'Direct-device mixed-precision Metal 4 NAX tensor matmul, Channels-Last NHWC BF16 Video VAE decoding (21.8× faster), Gemma 4 prefix trimming (15.5× faster), and register-resident FlashSDPA unlock desktop-class LTX-2.5 8-bit generation directly on a MacBook Pro.',
+        chart1Title: 'End-to-End 768×512 17f + 48 kHz Stereo (Lower is Faster)',
+        chart1Sub: 'Apple M5 Pro 64 GB · Official Lightricks/LTX-2.5 8-bit INT8-ConvRot weights',
+        barStudioWarm: 'Web Studio Warm Cache (Balanced, ResidencyPolicy::All)',
+        barCliCold: 'CLI Cold Start (Balanced, <= 22 GiB peak)',
+        barP0: 'After P0 (NHWC VAE + Gemma Trim + Dual-Arena)',
+        barBaseline: 'Initial v0 Baseline (Cold, NCHW Conv3D)',
+        chart2Title: 'Kernel Throughput: Metal 4 NAX vs. Metal 3 SIMD (Higher is Better)',
+        chart2Sub: 'ltfx bench on Apple M5 Pro · Direct BF16 × INT8 matmul2d & FlashSDPA',
+        colMetric: 'Dimension',
+        colPyMps: 'Python / ComfyUI (PyTorch MPS)',
+        colPyMlx: 'Python MLX Pipelines',
+        rowRuntime: 'Runtime Stack',
+        rowRuntimeRs: 'Single 11 MB Rust binary + system ffmpeg',
+        rowRuntimePy: 'Python 3.11+ + PyTorch + ComfyUI + comfy-kitchen (~6+ GB)',
+        rowRuntimeMlx: 'Python + C++ MLX runtime + external mlx.metallib',
+        rowSize: 'Distribution Size',
+        rowSizeRs: '4.3 MB tarball / 11 MB binary (embedded Metal 3/4 + Studio)',
+        rowSizePy: 'Multi-GB virtualenv & custom nodes',
+        rowSizeMlx: 'Hundreds of MB + 180–226 MB external metallib',
+        rowConvRot: 'INT8-ConvRot (H4^⊗4)',
+        rowConvRotRs: 'Native Regular Hadamard + fused GELU+FWHT + NAX BF16×INT8',
+        rowConvRotPy: 'Requires comfy-kitchen CUDA/CPU fallbacks',
+        rowConvRotMlx: 'Requires checkpoint re-quantization / conversion',
+        rowVae: 'Video VAE Decode (768×512 17f)',
+        rowVaeRs: '1.7–1.9 s (NHWC BF16 chunked im2col + NAX, 21.8× speedup)',
+        rowVaePy: 'Slow 3D Conv on MPS (frequent CPU tiling)',
+        rowVaeMlx: 'Standard graph conv execution',
+        rowGemma: 'Gemma 4 12B Text Encode',
+        rowGemmaRs: '0.2 s (prefix-trimmed execution, 15.5× speedup)',
+        rowGemmaPy: 'Full padded 1024-token prefill overhead',
+        rowGemmaMlx: 'Python tokenizer + lazy graph dispatch',
+        rowMem: 'Unified Memory Policy',
+        rowMemRs: '<= 22 GiB strict 3-stage CLI · Auto hot cache + 15m auto-evict',
+        rowMemPy: 'High allocator fragmentation & MPS OOM risk',
+        rowMemMlx: 'Manual cache management',
+        rowUi: 'Web Studio & API',
+        rowUiRs: 'Embedded Cinema Web Studio + REST/SSE API (ltfx serve)',
+        rowUiPy: 'External Node/Python ComfyUI workflow UI',
+        rowUiMlx: 'CLI / Python scripts',
+        benchFootnote: 'All ltx-rs timings were measured locally on Apple M5 Pro (64 GB, macOS, Metal 4.0 NAX) with official Lightricks/LTX-2.5 8-bit INT8-ConvRot safetensors (~37.0 GiB total) and hardware h264_videotoolbox muxing.',
+        archTag: 'Architecture',
+        archTitle: 'Three-Stage Memory Isolation Built for Apple Silicon',
+        archDesc: 'Every layer of LTX-2.5 — from Gemma 4 12B and the 48-layer 22B dual-stream DiT to NHWC 3D Video VAE and BigVGAN v2 48 kHz stereo vocoder — runs on hand-written AOT Metal kernels with zero Python or MLX overhead.',
+        p1Title: 'Gemma 4 12B',
+        p1Desc: 'Prefix-trimmed INT8-ConvRot + FeatureExtractorV2 (0.2 s)',
+        p2Title: '22B DiT Stage 1',
+        p2Desc: '48L dual-stream AV · 8-step Ancestral Euler SDE + 3D/1D RoPE',
+        p3Title: 'Upscaler ×2',
+        p3Desc: 'BF16 3D Spatial Latent Upsampler with per-channel stats',
+        p4Title: '22B DiT Stage 2',
+        p4Desc: '2-step TDP or 3-step Cinema refinement with dual-arena batching',
+        p5Title: 'Video & Audio VAE',
+        p5Desc: 'NHWC BF16 Conv3D (1.7 s) + Causal AudioVAE & BigVGAN v2 48 kHz',
+        p6Title: 'VideoToolbox MP4',
+        p6Desc: 'Overlapping temporal decode piped into h264_videotoolbox + AAC',
+        diag1Title: 'System Architecture',
+        diag2Title: 'Three-Stage Pipeline & Unified Memory',
+        openSvg: 'Full SVG ↗',
+        openSvg2: 'Full SVG ↗',
+        f1Title: 'Dual-Tier AOT Embedded Shaders',
+        f1Desc: 'Compiles Metal 4.0 NAX (M5 / macOS 26+, 258 KiB) and portable Metal 3.1 (M1–M5 / macOS 14+, 193 KiB) directly into one signed binary with explicit deployment targets.',
+        f2Title: 'Direct BF16 × INT8 NAX Matmul',
+        f2Desc: 'Uses Metal 4 mpp::tensor_ops::matmul2d directly on device BF16 activations and INT8-ConvRot weights, matching dense BF16 speed (30.95 TFLOPS) without W8A8 quality loss.',
+        f3Title: 'Audited Safe Rust Boundary',
+        f3Desc: 'All objc2-metal unsafe FFI is isolated solely inside crates/metal-runtime. All 6 higher-level model, pipeline, and CLI crates are 100% safe Rust.',
+        f4Title: 'Smart Unified Memory Caching',
+        f4Desc: 'CLI runs drop each stage to stay <= 22 GiB; Web Studio keeps weights hot on 48–64 GB+ Macs for 14.3 s warm runs, with instant Evict VRAM and a 15-minute idle watchdog.',
+        f5Title: 'Embedded Zero-Build Studio UI',
+        f5Desc: 'Run ltfx serve for a full cinema viewport at localhost:8787 with live SSE telemetry, Draft/Balanced/Cinema presets, resumable HF downloads, and MP4 gallery.',
+        f6Title: 'NHWC Video VAE & Streaming Mux',
+        f6Desc: 'Channels-Last NHWC BF16 ConvVideoDecoder with chunked im2col + NAX GEMM decodes in 1.7 s while streaming RGB24 windows directly into Apple VideoToolbox.',
+        quickTag: 'Quick Start',
+        quickTitle: 'Up and Running in Minutes',
+        quickDesc: 'Install the standalone signed macOS binary, download the official Lightricks/LTX-2.5 8-bit weights, and generate via Cinema Web Studio, CLI, or the Rust pipeline crate.',
+        tabInstall: 'macOS Prebuilt Binary',
+        tabStudio: 'Web Studio & CLI',
+        tabRust: 'Rust Crate',
+        copy: 'Copy',
+        copied: 'Copied!',
+        relTag: 'macOS Apple Silicon Releases',
+        relTitle: 'Prebuilt Standalone Binaries',
+        relDesc: 'Every tagged version publishes a signed, self-contained aarch64-apple-darwin binary archive with SHA-256 checksum directly from GitHub Releases.',
+        latestBadge: 'Latest Release',
+        dlMac: 'Download macOS arm64',
+        dlSha: 'SHA-256',
+        viewNotes: 'Release Notes',
+        relLive: 'Synced live from GitHub Releases API.',
+        relFallback: 'Showing cached release snapshot (GitHub API unavailable or rate-limited).',
+        footerCredit: 'Powered by Lightricks LTX-2.5 & Apple Metal 4 NAX',
+        footerRel: 'All Releases',
+      },
+      zh: {
+        navBench: '性能基准',
+        navArch: '架构设计',
+        navQuick: '快速上手',
+        navRel: 'macOS 发行版',
+        eyebrow: '零 Python · 零 MLX · 原生 Apple Metal 3.1 / 4.0 NAX · M1–M5 · macOS 14.0+',
+        heroTitle: 'Apple Silicon 原生 LTX-2.5 音视频联合生成 — <span class="accent-text">纯 Rust &amp; Metal 4 NAX</span>',
+        heroSub: '纯 Rust 编写的 Lightricks LTX-2.5（8-bit INT8-ConvRot）原生 Apple Metal 3/4 NAX 推理引擎与嵌入式电影级 Web Studio。单个 11 MB 已签名 macOS 可执行文件静态内嵌双档 AOT 着色器——实测混合精度矩阵算力达 30.63 TFLOPS，768×512 双阶段音视频热缓存生成仅需 14.3 秒。',
+        heroInstallLabel: '一键安装（Apple Silicon M1–M5，macOS 14.0+，含 SHA-256 与 Developer ID 签名校验）',
+        heroInstallNote: '零 Python、零 PyTorch、零 MLX。自动匹配 Metal 4.0 NAX（M5 / macOS 26+）或通用 Metal 3.1 SIMD（M1–M5 / macOS 14+）。MP4 硬件封装需系统安装 <code>ffmpeg</code>。<a href="install.sh" target="_blank" rel="noopener">查看 install.sh ↗</a>',
+        heroDownload: '下载 macOS 发行版',
+        heroCompare: '查看 M5 Pro 实测数据',
+        heroGitHub: '访问 GitHub 仓库',
+        kpi1Label: '热缓存双阶段音视频生成',
+        kpi1Note: '768×512 17 帧 + 48 kHz 立体声（较初版 12.3×）',
+        kpi2Label: 'TFLOPS INT8-ConvRot 算力',
+        kpi2Note: 'Metal 4 NAX 直读 BF16 × INT8 matmul2d',
+        kpi3Label: 'CLI 严控峰值统一内存',
+        kpi3Note: '三阶段隔离，64 GB Studio 自动开启热缓存',
+        kpi4Label: 'macOS 发行压缩包',
+        kpi4Note: '11 MB 单二进制 + 内嵌 Metal 3/4 + Web Studio',
+        benchTag: 'Apple M5 Pro（64 GB）真机实测',
+        benchTitle: '从 175.6 秒降至 14.3 秒 — 端到端 Metal 4 NAX 深度加速',
+        benchDesc: '通过直读设备端混合精度 Metal 4 NAX 矩阵乘、Channels-Last NHWC BF16 Video VAE 重写（提速 21.8×）、Gemma 4 前缀裁剪（提速 15.5×）与寄存器驻留 FlashSDPA，在 MacBook Pro 本地实现 14 秒级 LTX-2.5 8-bit 音视频联合生成。',
+        chart1Title: '端到端 768×512 17 帧 + 48 kHz 立体声耗时（越低越快）',
+        chart1Sub: 'Apple M5 Pro 64 GB · Lightricks/LTX-2.5 官方 8-bit INT8-ConvRot 全量真权重',
+        barStudioWarm: 'Web Studio 热缓存（Balanced，ResidencyPolicy::All）',
+        barCliCold: 'CLI 冷启动（Balanced，峰值显存 <= 22 GiB）',
+        barP0: 'P0 完成后（NHWC VAE + 裁剪 Gemma + 双 Arena）',
+        barBaseline: '初版 v0 基线（冷启动，NCHW Conv3D）',
+        chart2Title: '核心算子吞吐：Metal 4 NAX 对比 Metal 3 SIMD（越高越快）',
+        chart2Sub: 'Apple M5 Pro 实测 ltfx bench · 直读 BF16 × INT8 matmul2d 与 FlashSDPA',
+        colMetric: '对比维度',
+        colPyMps: 'Python / ComfyUI（PyTorch MPS）',
+        colPyMlx: 'Python MLX 管线',
+        rowRuntime: '运行时依赖',
+        rowRuntimeRs: '单个 11 MB Rust 二进制 + 系统 ffmpeg',
+        rowRuntimePy: 'Python 3.11+ + PyTorch + ComfyUI + comfy-kitchen（约 6+ GB）',
+        rowRuntimeMlx: 'Python + C++ MLX 运行时 + 外部 mlx.metallib',
+        rowSize: '分发与安装体积',
+        rowSizeRs: '4.3 MB 压缩包 / 11 MB 单文件（内嵌 Metal 3/4 + Studio）',
+        rowSizePy: '数 GB 虚拟环境与自定义节点',
+        rowSizeMlx: '数百 MB 环境 + 180–226 MB 外部 metallib',
+        rowConvRot: 'INT8-ConvRot (H4^⊗4)',
+        rowConvRotRs: '原生正规 Hadamard + 融合 GELU+FWHT + NAX BF16×INT8',
+        rowConvRotPy: '依赖 comfy-kitchen CUDA/CPU 回退',
+        rowConvRotMlx: '需要重新量化或格式转换',
+        rowVae: 'Video VAE 解码（768×512 17f）',
+        rowVaeRs: '1.7–1.9 秒（NHWC BF16 分块 im2col + NAX，提速 21.8×）',
+        rowVaePy: 'MPS 3D 卷积较慢（常需 CPU 分块）',
+        rowVaeMlx: '常规图卷积执行',
+        rowGemma: 'Gemma 4 12B 文本编码',
+        rowGemmaRs: '0.2 秒（前缀裁剪执行，提速 15.5×）',
+        rowGemmaPy: '完整填充 1024 Token Prefill 开销',
+        rowGemmaMlx: 'Python 分词 + 惰性建图调度',
+        rowMem: '统一内存策略',
+        rowMemRs: '<= 22 GiB 严控三阶段 CLI · Studio 自动热缓存 + 15 分钟自动释放',
+        rowMemPy: '显存碎片高、易触发 MPS OOM',
+        rowMemMlx: '需手动释放缓存',
+        rowUi: 'Web 工作台与 API',
+        rowUiRs: '内置 Cinema Web Studio + REST/SSE API（ltfx serve）',
+        rowUiPy: '外部 Node/Python ComfyUI 节点界面',
+        rowUiMlx: 'CLI / Python 脚本',
+        benchFootnote: 'ltx-rs 全部耗时均实测于 Apple M5 Pro（64 GB，macOS，Metal 4.0 NAX），使用官方 Lightricks/LTX-2.5 8-bit INT8-ConvRot 权重（共约 37.0 GiB）及 Apple Silicon 硬件 h264_videotoolbox 封装。',
+        archTag: '底层架构',
+        archTitle: '专为 Apple Silicon 打造的三阶段内存隔离与原生引擎',
+        archDesc: '从 Gemma 4 12B、48 层 22B 双流 DiT 到 NHWC 3D Video VAE 与 BigVGAN v2 48 kHz 立体声声码器，全链路运行在手写 AOT Metal 核函数上，零 Python 与 MLX 开销。',
+        p1Title: 'Gemma 4 12B',
+        p1Desc: '前缀裁剪 INT8-ConvRot + FeatureExtractorV2（0.2 秒）',
+        p2Title: '22B DiT 第一阶段',
+        p2Desc: '48 层双流音视频 · 8 步 Ancestral Euler SDE + 3D/1D RoPE',
+        p3Title: '空间超分 ×2',
+        p3Desc: 'BF16 3D 潜空间 2 倍超分与逐通道统计校准',
+        p4Title: '22B DiT 第二阶段',
+        p4Desc: '2 步 TDP 快速细化或 3 步电影精修 + 双 Arena 流水线',
+        p5Title: '音视频 VAE 解码',
+        p5Desc: 'NHWC BF16 Conv3D（1.7 秒）+ 因果 AudioVAE & BigVGAN v2 48 kHz',
+        p6Title: 'VideoToolbox 封装',
+        p6Desc: '时序窗口流式边解码边管道送入 h264_videotoolbox + AAC',
+        diag1Title: '系统总架构',
+        diag2Title: '三阶段推理流与统一内存驻留布局',
+        openSvg: '查看高清 SVG ↗',
+        openSvg2: '查看高清 SVG ↗',
+        f1Title: '双档 AOT 着色器单文件内嵌',
+        f1Desc: '编译期以显式部署目标打包 Metal 4.0 NAX（M5 / macOS 26+，258 KiB）与通用 Metal 3.1（M1–M5 / macOS 14+，193 KiB），单二进制全机自动适配。',
+        f2Title: '直读 BF16 × INT8 NAX 矩阵乘',
+        f2Desc: '直接对设备端 BF16 激活与 INT8-ConvRot 权重调用 Metal 4 mpp::tensor_ops::matmul2d，30.63 TFLOPS 逼近稠密 BF16 峰值且不牺牲激活精度。',
+        f3Title: '严格安全边界（100% 安全上层）',
+        f3Desc: '全部 objc2-metal unsafe FFI 仅隔离在 crates/metal-runtime 单个底层 crate 内，其余 6 个模型、管线与 CLI crate 全程 #![forbid(unsafe_code)]。',
+        f4Title: '智能统一内存驻留与回收',
+        f4Desc: 'CLI 默认严控三阶段释放（<= 22 GiB）；Web Studio 在 48–64 GB+ Mac 上自动保持热缓存实现 14.3 秒极速生成，支持一键 Evict VRAM 与 15 分钟空闲归零。',
+        f5Title: '零构建嵌入式 Cinema Web Studio',
+        f5Desc: '运行 ltfx serve 即在 localhost:8787 启动电影级暗色工作台，提供实时 SSE 遥测、Draft/Balanced/Cinema 预设、断点下载与作品画廊。',
+        f6Title: 'NHWC Video VAE 与流式封装',
+        f6Desc: 'Channels-Last NHWC BF16 ConvVideoDecoder 结合分块 im2col + NAX GEMM 将解码压缩至 1.7 秒，同时流式输出至 Apple VideoToolbox。',
+        quickTag: '快速开始',
+        quickTitle: '几分钟内跑通本地 LTX-2.5 音视频生成',
+        quickDesc: '一行命令安装已签名 macOS 独立二进制，下载官方 Lightricks/LTX-2.5 8-bit 权重，通过内置 Cinema Web Studio、CLI 或 Rust 库直接生成同步音视频。',
+        tabInstall: 'macOS 预编译二进制',
+        tabStudio: 'Web Studio 与 CLI',
+        tabRust: 'Rust Crate 嵌入',
+        copy: '复制',
+        copied: '已复制！',
+        relTag: 'macOS Apple Silicon 发行版',
+        relTitle: '预编译独立可执行文件下载',
+        relDesc: '每个版本 Tag 均构建已签名、自包含的 aarch64-apple-darwin 发行压缩包与 SHA-256 校验文件，实时同步自 GitHub Releases。',
+        latestBadge: '最新版本',
+        dlMac: '下载 macOS arm64',
+        dlSha: 'SHA-256 校验',
+        viewNotes: '查看更新日志',
+        relLive: '已实时同步 GitHub Releases API。',
+        relFallback: '当前展示内置快照数据（GitHub API 暂时不可达或触发限流）。',
+        footerCredit: '基于 Lightricks LTX-2.5 与 Apple Metal 4 NAX 构建',
+        footerRel: '全部发行版',
+      }
+    };
+
+    function formatBytes(bytes) {
+      if (!bytes) return '';
+      const mb = bytes / (1024 * 1024);
+      return mb >= 1 ? `${mb.toFixed(1)} MB` : `${(bytes / 1024).toFixed(1)} KB`;
+    }
+
+    function formatDate(iso) {
+      if (!iso) return '';
+      try {
+        return new Date(iso).toLocaleDateString(currentLang === 'zh' ? 'zh-CN' : 'en-US', {
+          year: 'numeric', month: 'short', day: 'numeric'
+        });
+      } catch (_) { return iso.slice(0, 10); }
+    }
+
+    function getLatestTagAndAsset() {
+      const latest = loadedReleases[0];
+      const tag = latest ? latest.tag_name : 'v0.1.0';
+      const macAsset = latest?.assets?.find(a => a.name.endsWith('.tar.gz')) || {
+        name: `ltfx-${tag}-aarch64-apple-darwin.tar.gz`,
+        browser_download_url: `https://github.com/${REPO}/releases/download/${tag}/ltfx-${tag}-aarch64-apple-darwin.tar.gz`,
+        size: 4500000
+      };
+      return { tag, macAsset };
+    }
+
+    function getCodeSnippets() {
+      const { tag } = getLatestTagAndAsset();
+      if (currentLang === 'zh') {
+        return {
+          install: `# 1. 一键安装最新 macOS Apple Silicon 通用二进制 (${tag}，支持 M1–M5 / macOS 14.0+)\ncurl -fsSL https://tyrchen.github.io/ltx-rs/install.sh | sh\n\n# 2. 探测 GPU、Metal 4 NAX 启用状态与模型就绪情况\nltfx info\n\n# 3. 下载官方 Lightricks/LTX-2.5 8-bit 权重（需先在 HF 接受许可并设置 HF_TOKEN）\nexport HF_TOKEN="hf_..."\nltfx download`,
+          studio: `# 启动内置 Cinema Web Studio（http://127.0.0.1:8787，自动开启自适应热缓存与 15 分钟空闲回收）\nltfx serve\n\n# 或直接使用 CLI 生成 768×512 双阶段高清视频 + 48 kHz 立体声同步音频\nltfx generate \\\n  --preset balanced --frames 49 \\\n  --prompt "A cinematic tracking shot through a rain-soaked Tokyo neon alley at midnight, soft jazz drifting from an open doorway, steady rain pattering on umbrellas" \\\n  --output tokyo_rain.mp4\n\n# 运行 Metal 4 NAX vs Metal 3 SIMD 微基准\nltfx bench`,
+          rust: `use std::{path::Path, sync::Arc};\nuse ltfx_core::QualityPreset;\nuse ltfx_metal_runtime::MetalContext;\nuse ltfx_pipeline::{LtxPipeline, ModelRegistry, ResidencyPolicy, default_models_dir};\n\nfn main() -> anyhow::Result<()> {\n    let ctx = Arc::new(MetalContext::new()?);\n    let registry = ModelRegistry::new(default_models_dir());\n    let pipeline = LtxPipeline::with_residency_policy(ctx, registry, ResidencyPolicy::Auto)?;\n\n    let cfg = QualityPreset::Balanced.to_config(42, 49, 24.0, true);\n    let meta = pipeline.generate(\n        "A misty bamboo forest at sunrise with golden sunbeams and gentle wind",\n        &cfg,\n        Path::new("bamboo.mp4"),\n        |ev| println!("[{:>5.1}% | GPU {} MiB] {}", ev.progress_pct, ev.gpu_allocated_mib, ev.message),\n    )?;\n    println!("Saved {} ({}x{}, {:.1}s)", meta.filename, meta.width, meta.height, meta.generation_secs);\n    Ok(())\n}`
+        };
+      }
+      return {
+        install: `# 1. One-line install for Apple Silicon macOS (${tag}, M1–M5 / macOS 14.0+)\ncurl -fsSL https://tyrchen.github.io/ltx-rs/install.sh | sh\n\n# 2. Probe GPU, Metal 4 NAX status, working set, and model readiness\nltfx info\n\n# 3. Download official Lightricks/LTX-2.5 8-bit weights (accept HF license & set HF_TOKEN)\nexport HF_TOKEN="hf_..."\nltfx download`,
+        studio: `# Launch embedded Cinema Web Studio (http://127.0.0.1:8787, auto hot-cache + 15m idle eviction)\nltfx serve\n\n# Or generate a 768x512 two-stage video with 48 kHz stereo audio from CLI\nltfx generate \\\n  --preset balanced --frames 49 \\\n  --prompt "A cinematic tracking shot through a rain-soaked Tokyo neon alley at midnight, soft jazz drifting from an open doorway, steady rain pattering on umbrellas" \\\n  --output tokyo_rain.mp4\n\n# Run Metal 4 NAX vs Metal 3 SIMD kernel benchmarks\nltfx bench`,
+        rust: `use std::{path::Path, sync::Arc};\nuse ltfx_core::QualityPreset;\nuse ltfx_metal_runtime::MetalContext;\nuse ltfx_pipeline::{LtxPipeline, ModelRegistry, ResidencyPolicy, default_models_dir};\n\nfn main() -> anyhow::Result<()> {\n    let ctx = Arc::new(MetalContext::new()?);\n    let registry = ModelRegistry::new(default_models_dir());\n    let pipeline = LtxPipeline::with_residency_policy(ctx, registry, ResidencyPolicy::Auto)?;\n\n    let cfg = QualityPreset::Balanced.to_config(42, 49, 24.0, true);\n    let meta = pipeline.generate(\n        "A misty bamboo forest at sunrise with golden sunbeams and gentle wind",\n        &cfg,\n        Path::new("bamboo.mp4"),\n        |ev| println!("[{:>5.1}% | GPU {} MiB] {}", ev.progress_pct, ev.gpu_allocated_mib, ev.message),\n    )?;\n    println!("Saved {} ({}x{}, {:.1}s)", meta.filename, meta.width, meta.height, meta.generation_secs);\n    Ok(())\n}`
+      };
+    }
+
+    function copyHeroInstall() {
+      const text = document.getElementById('heroInstallCmd').textContent;
+      navigator.clipboard?.writeText(text).then(() => {
+        const btn = document.getElementById('heroCopyBtn');
+        btn.textContent = I18N[currentLang].copied;
+        setTimeout(() => { btn.textContent = I18N[currentLang].copy; }, 1600);
+      });
+    }
+
+    function renderCode() {
+      const snippets = getCodeSnippets();
+      document.getElementById('codeDisplay').textContent = snippets[currentTab];
+    }
+
+    function showTab(tab, btn) {
+      currentTab = tab;
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+      renderCode();
+    }
+
+    function copyCode() {
+      const text = document.getElementById('codeDisplay').textContent;
+      navigator.clipboard?.writeText(text).then(() => {
+        const btn = document.getElementById('copyBtn');
+        btn.textContent = I18N[currentLang].copied;
+        setTimeout(() => { btn.textContent = I18N[currentLang].copy; }, 1600);
+      });
+    }
+
+    function escapeHtml(s) {
+      return String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function renderReleases() {
+      const t = I18N[currentLang];
+      const latestMount = document.getElementById('releaseLatestMount');
+      const histMount = document.getElementById('releaseHistoryMount');
+      const heroBtn = document.getElementById('heroDownloadBtn');
+
+      if (!loadedReleases.length) {
+        latestMount.innerHTML = '';
+        histMount.innerHTML = '';
+        return;
+      }
+
+      const latest = loadedReleases[0];
+      const macTar = latest.assets?.find(a => a.name.endsWith('.tar.gz'));
+      const macSha = latest.assets?.find(a => a.name.endsWith('.sha256'));
+      const cleanSummary = (latest.body || '')
+        .replace(/```[\s\S]*?```/g, '')
+        .replace(/^#+\s*/gm, '')
+        .replace(/\*\*/g, '')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .slice(0, 6)
+        .join('\n');
+
+      const heroTag = document.getElementById('heroInstallTag');
+      if (heroTag) heroTag.textContent = latest.tag_name;
+      if (macTar) {
+        heroBtn.href = macTar.browser_download_url;
+        heroBtn.textContent = `${t.dlMac} (${latest.tag_name})`;
+      }
+
+      latestMount.innerHTML = `
+        <div class="release-latest">
+          <div class="release-top">
+            <div class="release-tag-row">
+              <span class="badge-latest">${escapeHtml(t.latestBadge)}</span>
+              <span class="release-ver">${escapeHtml(latest.tag_name)}</span>
+              <span class="release-date">${escapeHtml(formatDate(latest.published_at))}</span>
+            </div>
+            <a class="btn btn-secondary btn-sm" href="${escapeHtml(latest.html_url)}" target="_blank" rel="noopener">${escapeHtml(t.viewNotes)} ↗</a>
+          </div>
+          <div class="release-summary">${escapeHtml(cleanSummary)}</div>
+          <div class="asset-row">
+            ${macTar ? `<a class="btn btn-primary" href="${escapeHtml(macTar.browser_download_url)}">${escapeHtml(t.dlMac)} · ${escapeHtml(formatBytes(macTar.size))}</a>` : ''}
+            ${macSha ? `<a class="btn btn-secondary" href="${escapeHtml(macSha.browser_download_url)}">${escapeHtml(t.dlSha)}</a>` : ''}
+          </div>
+          <div class="code-box" style="padding: 14px 16px; font-size: 12.5px;"><pre>curl -fsSL https://tyrchen.github.io/ltx-rs/install.sh | sh</pre></div>
+        </div>
+      `;
+
+      const older = loadedReleases.slice(1);
+      histMount.innerHTML = older.map(rel => {
+        const tar = rel.assets?.find(a => a.name.endsWith('.tar.gz'));
+        const sha = rel.assets?.find(a => a.name.endsWith('.sha256'));
+        return `
+          <div class="release-item">
+            <div class="release-tag-row">
+              <strong>${escapeHtml(rel.tag_name)}</strong>
+              <span class="release-date">${escapeHtml(formatDate(rel.published_at))}</span>
+              <span class="release-date">${escapeHtml(rel.name || '')}</span>
+            </div>
+            <div class="asset-row" style="margin-bottom:0;">
+              ${tar ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(tar.browser_download_url)}">${escapeHtml(t.dlMac)} (${escapeHtml(formatBytes(tar.size))})</a>` : ''}
+              ${sha ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(sha.browser_download_url)}">SHA-256</a>` : ''}
+              <a class="btn btn-secondary btn-sm" href="${escapeHtml(rel.html_url)}" target="_blank" rel="noopener">${escapeHtml(t.viewNotes)}</a>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function setLang(lang) {
+      currentLang = lang;
+      localStorage.setItem('ltx_pages_lang', lang);
+      document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+      document.getElementById('btnEn').classList.toggle('active', lang === 'en');
+      document.getElementById('btnZh').classList.toggle('active', lang === 'zh');
+
+      const dict = I18N[lang];
+      document.querySelectorAll('[data-i18n]').forEach(el => {
+        const key = el.getAttribute('data-i18n');
+        if (dict[key]) el.textContent = dict[key];
+      });
+      document.querySelectorAll('[data-i18n-html]').forEach(el => {
+        const key = el.getAttribute('data-i18n-html');
+        if (dict[key]) el.innerHTML = dict[key];
+      });
+      renderCode();
+      renderReleases();
+    }
+
+    async function loadReleases() {
+      const statusEl = document.getElementById('releaseStatus');
+      try {
+        const res = await fetch(`https://api.github.com/repos/${REPO}/releases?per_page=10`, {
+          headers: { 'Accept': 'application/vnd.github+json' }
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (Array.isArray(data) && data.length > 0) {
+          loadedReleases = data;
+          renderReleases();
+          renderCode();
+          statusEl.textContent = I18N[currentLang].relLive;
+          return;
+        }
+        throw new Error('empty releases');
+      } catch (_) {
+        try {
+          const fallback = await fetch('./releases.json');
+          loadedReleases = await fallback.json();
+        } catch (_) {
+          loadedReleases = [];
+        }
+        renderReleases();
+        renderCode();
+        statusEl.textContent = I18N[currentLang].relFallback;
+      }
+    }
+
+    const saved = localStorage.getItem('ltx_pages_lang');
+    const initialLang = saved || ((navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en');
+    setLang(initialLang);
+    loadReleases();
+  </script>
+</body>
+</html>

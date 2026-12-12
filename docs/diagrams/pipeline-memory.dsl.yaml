@@ -1,0 +1,332 @@
+version: 3
+kind: architecture
+title: LTX-2.5 Three-Stage Pipeline & Unified Memory Architecture
+subtitle: Memory-Isolated Load/Drop vs. Adaptive Residency Cache · Zero-Sync Dual-Arena Metal 4 NAX
+theme: clean
+direction: TB
+seed: 42
+
+groups:
+  - id: stage_a
+    label: "Stage A · Text Conditioning (~0.2 s)"
+    icon: layers
+    tier: 0
+    headerPosition: left-rail
+    style: subtle
+    emphasis: default
+    childOrder: explicit
+    children:
+      - prompt_tok
+      - gemma_prefix
+      - feat_ext
+
+  - id: stage_b
+    label: "Stage B · 22B Asymmetric Dual-Stream DiT"
+    icon: brain
+    tier: 1
+    headerPosition: left-rail
+    style: solid
+    emphasis: primary
+    childOrder: explicit
+    children:
+      - dit_s1
+      - upscaler_x2
+      - dit_s2
+
+  - id: stage_c
+    label: "Stage C · Streaming Decode & Hardware Mux"
+    icon: bolt
+    tier: 2
+    headerPosition: left-rail
+    style: solid
+    emphasis: secondary
+    childOrder: explicit
+    children:
+      - nhwc_vae
+      - audio_vocoder
+      - stream_mux
+
+  - id: mem_policies
+    label: "Unified Memory Residency Policies"
+    icon: gpu
+    tier: 3
+    headerPosition: left-rail
+    style: dashed
+    emphasis: accent
+    childOrder: explicit
+    children:
+      - pol_none
+      - pol_dit_vae
+      - pol_all
+
+  - id: nax_engine
+    label: "Metal 4.0 NAX / Metal 3.1 Compute Primitives"
+    icon: chip
+    tier: 4
+    headerPosition: left-rail
+    style: subtle
+    emphasis: warn
+    childOrder: explicit
+    children:
+      - h4_convrot
+      - nax_matmul
+      - flash_sdpa
+
+nodes:
+  # ── Tier 0: Stage A ─────────────────────────────────────────────────────
+  - id: prompt_tok
+    label: Embedded Tokenizer
+    sublabel: Gemma 4 vocab · left-pad
+    shape: pill
+    icon: layers
+    group: stage_a
+
+  - id: gemma_prefix
+    label: Gemma 4 12B (Prefix-Trim)
+    sublabel: Real prefix only · 15.5x faster
+    shape: box
+    icon: brain
+    badge: 0.2 s
+    emphasis: accent
+    group: stage_a
+
+  - id: feat_ext
+    label: FeatureExtractorV2
+    sublabel: 256 / 512 / 1024 ctx tokens
+    shape: box
+    emphasis: default
+    group: stage_a
+
+  # ── Tier 1: Stage B ─────────────────────────────────────────────────────
+  - id: dit_s1
+    label: Stage-1 Distilled DiT
+    sublabel: 8x Euler SDE · 48L Dual-Arena
+    shape: box
+    icon: brain
+    badge: 6.6 s
+    emphasis: primary
+    group: stage_b
+
+  - id: upscaler_x2
+    label: Spatial Upscaler x2
+    sublabel: BF16 3D Latent 2x · per-ch stats
+    shape: box
+    icon: bolt
+    badge: 1.4 s
+    emphasis: accent
+    group: stage_b
+
+  - id: dit_s2
+    label: Stage-2 Refinement DiT
+    sublabel: 2-step TDP or 3-step Cinema
+    shape: box
+    icon: brain
+    badge: 3.8 s
+    emphasis: primary
+    group: stage_b
+
+  # ── Tier 2: Stage C ─────────────────────────────────────────────────────
+  - id: nhwc_vae
+    label: NHWC Video VAE
+    sublabel: Chunked im2col + NAX · 21.8x
+    shape: box
+    icon: gpu
+    badge: 1.7 s
+    emphasis: secondary
+    group: stage_c
+
+  - id: audio_vocoder
+    label: Audio VAE + BigVGAN v2
+    sublabel: Causal 2D -> 48 kHz Stereo
+    shape: box
+    icon: bolt
+    badge: 0.6 s
+    emphasis: secondary
+    group: stage_c
+
+  - id: stream_mux
+    label: Streaming MP4 Muxer
+    sublabel: Temporal overlap -> VideoToolbox
+    shape: pill
+    icon: server
+    emphasis: secondary
+    group: stage_c
+
+  # ── Tier 3: Unified Memory Residency Policies ───────────────────────────
+  - id: pol_none
+    label: ResidencyPolicy::None
+    sublabel: CLI default · Load -> Drop
+    shape: cylinder
+    icon: db
+    badge: "<= 22 GiB"
+    emphasis: default
+    group: mem_policies
+
+  - id: pol_dit_vae
+    label: ResidencyPolicy::DitAndVae
+    sublabel: 32-48 GB Mac · Hot DiT+VAE
+    shape: cylinder
+    icon: db
+    badge: "~22.3 GiB"
+    emphasis: accent
+    group: mem_policies
+
+  - id: pol_all
+    label: ResidencyPolicy::All
+    sublabel: 64 GB+ Studio · 15m auto-evict
+    shape: cylinder
+    icon: cloud
+    badge: "~37.4 GiB"
+    emphasis: warn
+    group: mem_policies
+
+  # ── Tier 4: Metal Compute Primitives ────────────────────────────────────
+  - id: h4_convrot
+    label: Regular Hadamard H4
+    sublabel: H4^kron4 / sqrt(G) + Fused GELU
+    shape: hexagon
+    icon: chip
+    emphasis: warn
+    group: nax_engine
+
+  - id: nax_matmul
+    label: NAX matmul2d GEMM
+    sublabel: Direct-device BF16 x INT8
+    shape: hexagon
+    icon: chip
+    badge: 30.63 TFLOPS
+    emphasis: warn
+    group: nax_engine
+
+  - id: flash_sdpa
+    label: Register FlashSDPA
+    sublabel: BQ=32 / BK=32 · 3D/1D RoPE
+    shape: hexagon
+    icon: chip
+    badge: 2.97 TFLOPS
+    emphasis: warn
+    group: nax_engine
+
+edges:
+  - from: prompt_tok
+    to: gemma_prefix
+    label: tokens
+    step: "1"
+    role: flow
+
+  - from: gemma_prefix
+    to: feat_ext
+    label: hidden states
+    step: "2"
+    role: flow
+
+  - from: feat_ext
+    to: dit_s1
+    label: text embeds
+    step: "3"
+    role: flow
+    emphasis: primary
+
+  - from: dit_s1
+    to: upscaler_x2
+    label: S1 latents
+    step: "4"
+    role: flow
+    emphasis: primary
+
+  - from: upscaler_x2
+    to: dit_s2
+    label: 2x latents
+    step: "5"
+    role: flow
+    emphasis: primary
+
+  - from: dit_s1
+    to: nhwc_vae
+    label: 1-stage (Draft)
+    role: flow
+    style: dashed
+    emphasis: secondary
+
+  - from: dit_s2
+    to: audio_vocoder
+    label: audio latent
+    step: "6a"
+    role: flow
+    emphasis: secondary
+
+  - from: dit_s2
+    to: nhwc_vae
+    label: video latent
+    step: "6b"
+    role: flow
+    emphasis: secondary
+
+  - from: audio_vocoder
+    to: stream_mux
+    label: 48 kHz WAV
+    step: "7"
+    role: flow
+    emphasis: secondary
+
+  - from: nhwc_vae
+    to: stream_mux
+    label: RGB24 stream
+    role: flow
+    emphasis: secondary
+
+  - from: nhwc_vae
+    to: pol_none
+    label: strict peak
+    role: dependency
+    style: dotted
+
+  - from: audio_vocoder
+    to: pol_dit_vae
+    label: mid-RAM tier
+    role: dependency
+    style: dotted
+
+  - from: stream_mux
+    to: pol_all
+    label: zero-reload 14.3 s
+    role: dependency
+    style: dotted
+
+  - from: pol_none
+    to: h4_convrot
+    label: .comfy_quant
+    role: dependency
+    style: dashed
+
+  - from: pol_dit_vae
+    to: nax_matmul
+    label: Dual-Arena
+    role: dependency
+    style: dashed
+
+  - from: pol_all
+    to: flash_sdpa
+    label: MTLResidencySet
+    role: dependency
+    style: dashed
+
+legend:
+  position: bottom-right
+  items:
+    - label: End-to-end generation flow (14.3 s warm)
+      style: solid
+      role: flow
+      emphasis: primary
+    - label: Kernel & arena execution binding
+      style: dashed
+      role: async
+      emphasis: default
+    - label: Residency tier selection
+      style: dotted
+      role: dependency
+      emphasis: muted
+
+layout:
+  pattern: tiered-stack
+  tierOrder: explicit
